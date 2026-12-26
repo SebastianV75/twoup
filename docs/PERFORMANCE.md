@@ -6,6 +6,49 @@ All runtime and benchmark numbers are the **median of 5 runs** (after 1 warmup) 
 
 ---
 
+## Real-Window Peak Memory: Waiting for CPU-First Handover and `smaps` Breakdown (#123)
+
+On Linux, Rune opens a window on its software painter (`CpuPainter`, 11 `rune-cpu-paint-*` threads and a `4.95 MiB` `/memfd:rune-frame` buffer) so the window maps in `~47 ms`, then hands over to the GPU at `~220–240 ms`. Previously, Twoup started reading and decoding the first pull request's captures on frame 1 while `CpuPainter` was still active, overlapping a `~19 MiB` PNG read with the CPU painter, its framebuffer, and GPU initialization, and leaving `+5` to `+10 MiB` retained on the main `[heap]` after handover.
+
+Twoup now waits to record the window scale and read captures until `cx.renderer_kind()` is GPU or `cx.render_tier()` has settled (so CPU-only machines still load captures once `SoftwareCpu` settles).
+
+**In a real window** (shipping release build, private headless Sway, `1440×900`, 1×, throwaway inbox of 20 pull requests with `2880×1800` ~19 MiB PNGs and throwaway `HOME`, 3 s wait then 19 presses of `j` 150 ms apart, 1 warmup + 5 runs, before and after in turns, `099830a` before):
+
+| Metric (median `[min–max]`) | Before (`099830a`) | After | Change |
+| --- | --- | --- | --- |
+| Pre-walk peak `VmHWM` (3 s after open) | `237.0 MiB` `[236.4–238.1]` | `204.5 MiB` `[204.3–204.8]` | **-32.5 MiB** |
+| Full 20-PR walk peak `VmHWM` | `237.0 MiB` `[236.4–238.1]` | `214.4 MiB` `[213.2–214.7]` | **-22.6 MiB** |
+| Pre-walk settled `VmRSS` (`t = 2 s`) | `200.5 MiB` (`RssAnon 50.9`) | `186.8 MiB` (`RssAnon 42.5`) | **-13.7 MiB** |
+| Cold first run (empty NVIDIA shader cache) | `297.7 MiB` | `286.9 MiB` (`275.7` pre-walk) | -10.8 MiB |
+| Launch to mapped window (headless Sway) | `47.6 ms` `[47.3–48.5]` | `47.4 ms` `[46.8–48.0]` | Flat (budget `< 100 ms`) |
+
+- Pre-walk runs: Before `237.0, 238.1, 237.4, 236.9, 236.4`; After `204.3, 204.5, 204.8, 204.6, 204.3`.
+- Full-walk runs: Before `237.0, 238.1, 237.4, 236.9, 236.4`; After `214.6, 213.2, 214.4, 214.4, 214.7`.
+- **Disabling CPU-first startup (`RUNE_CPU_FIRST=off`)** reaches `196.4 MiB` `[196.1–197.0]` pre-walk and `211.0 MiB` `[210.1–211.7]` over the full walk, but regresses launch-to-mapped from `47.6 ms` to `156.1 ms` `[154.1–161.3]` (over the `100 ms` budget), so CPU-first startup is kept.
+- **Headless frame times stay inside the `8 ms` budget** (release build with `rune/tooling,rune/frame-profile`, `1440×900`, 1×, `120 fps`, 1 warmup + 5 runs): 20-PR `--realtime` walk p50 `0.40 ms` / p95 `3.45 ms` `[3.38–3.53]`; sample `j`/`k` p50 `0.14 ms` / p95 `1.79 ms` `[1.78–1.80]`.
+- **Visual parity**: final walk screenshots match bit-for-bit (`0` pixel diffs across runs 2–5; run 1 differed only on a minute-rollover age label).
+
+**What makes up the remaining `214.4 MiB` peak (`/proc/<pid>/smaps` + `/proc/<pid>/status`)**:
+
+At the walk peak (`VmRSS 214.0 MiB`: `RssFile 129.0`, `RssAnon 62.8`, `RssShmem 22.1 MiB`), `73.4 MiB` of mapped files is `Shared_Clean` shared with other desktop apps (`smaps_rollup` `PSS` is `131.3 MiB`, or `~153 MiB` including all `RssShmem`):
+
+| Category (walk peak, warm shader cache) | `RSS` | `PSS` | `Shared_Clean` | `Private_Clean` | `Private_Dirty` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NVIDIA driver libraries (`libnvidia-gpucomp` `30.5`, `eglcore` `12.9`, `glcore` `6.8`, `glvkspirv` `3.4`, `GLX`/`EGL`/`glsi` `3.0`) | `56.6 MiB` | `20.5 MiB` | `45.3 MiB` | `3.9 MiB` | `7.4 MiB` |
+| App, Rune runtime & driver private `[anon]` + `[heap]` + `[stack]` | `50.6 MiB` | `50.6 MiB` | `0.0 MiB` | `0.0 MiB` | `50.6 MiB` |
+| Twoup binary (`.text` `25.1`, `.rodata` `4.4`, `.data.rel.ro` `1.0`; ~90% Rune) | `30.6 MiB` | `30.6 MiB` | `0.0 MiB` | `29.5 MiB` | `1.1 MiB` |
+| NVIDIA `/dev/nvidiactl` (GPU memory mappings) | `21.9 MiB` | `21.9 MiB` | `0.0 MiB` | `0.0 MiB` | `21.9 MiB` |
+| Mesa / LLVM / Vulkan ICD loader (`libLLVM` `15.5`, `libgallium` `3.2`, `libvulkan`/`libEGL_mesa`/`SPIRV` `1.7`) | `20.5 MiB` | `6.4 MiB` | `17.0 MiB` | `0.3 MiB` | `3.2 MiB` |
+| System shared libraries (`libc`, `libgio`, `libstdc++`, `libglib`, `libX11`, `libdbus`, etc.) | `11.6 MiB` | `1.2 MiB` | `10.9 MiB` | `0.0 MiB` | `0.7 MiB` |
+| GPU / Wayland shared memory (`RssShmem` in `/proc/<pid>/status`) | `22.1 MiB` | — | — | — | — |
+
+- **Why `libLLVM` and `libgallium` (`18.8 MiB`) are mapped in a Vulkan app**: `LD_DEBUG=libs` shows `libGLX_nvidia.so.0` (NVIDIA's Vulkan ICD) loads GLVND `libEGL.so.1`, which initializes all installed EGL vendor ICDs including `libEGL_mesa.so.0`, pulling in `libgallium` and `libLLVM.so.23.1`.
+- **Empty-inbox floor**: opening a real window with **0 PRs and 0 PNGs** already peaks at `194.6 MiB` (`173.7 MiB` settled: `RssFile 124.0`, `RssAnon 31.9`, `RssShmem 17.8`), or `170.5 MiB` peak / `167.2 MiB` settled with `RUNE_CPU_FIRST=off`.
+- **What is inside `RssAnon` (`62.8 MiB` peak, `42.6 MiB` settled)**: `~12.3 MiB` is private dirty `.data`/`.got` of mapped `.so` libraries; `~30.4 MiB` settled is Rune runtime + fonts + glyph/image atlases + Vulkan driver heap (`~18.7 + 5.6 = 24.3 MiB` on an empty inbox, `+6 MiB` with 20 PRs); and `+19–22 MiB` during a decode is one compressed PNG file held in memory by `rune-image` plus its decoded output. The `+10 MiB` jump from pre-walk (`204.5`) to walk (`214.4`) happens when a `+3.3 MiB` `/dev/nvidiactl` + `+3.3 MiB` `RssShmem` GPU upload overlaps with the next PNG read.
+- **Cold first-run spike (`297–305 MiB`) confirmed**: with an empty `$XDG_CACHE_HOME/nvidia/GLCache`, NVIDIA maps `+34.3 MiB` more compiler code (`libnvidia-gpucomp` `49.7`, `libnvidia-rtcore` `11.0`, `libnvidia-glvkspirv` `7.8 MiB`) and allocates `+76.6 MiB` more private heap/anon (`[heap]` `54.5 MiB`) to compile shaders. Once `GLCache` is populated on run 1, subsequent runs drop immediately.
+
+---
+
 ## Walking 20 Pull Requests: Fewer Captures Read at Once
 
 Rune holds a whole compressed PNG in memory while it decodes it, and decodes up to four at once. Walking 20 pull requests of `2880×1800` captures read the open pair and the row pictures of the list at the same time: four PNGs of 20 MiB add about 80 MiB.
@@ -247,7 +290,7 @@ Decoding a single pair of `2880×1800` PNG captures (even simple UI screenshots 
 | Launch to mapped window (warm, Wayland) | `< 100 ms` | `34.6–46.2 ms` | Pass |
 | Idle CPU over 3 s (all threads, 200 stories) | `< 1.0%` (`< 30 ms` / 3 s, `0` ticks median) | `6.75 ms` (0.23% CPU, `0` ticks) | Pass |
 | Settled `VmRSS` at rest (200 stories) | `< 160 MiB` | `134.6 MiB` | Pass |
-| Peak `VmHWM` walking 20 PRs with `2880×1800` captures, `--realtime` | `< 200 MiB` | `221.1 MiB` in a real window (`281.9` before) and `170.9` to `185.4 MiB` without one, with 20 MiB PNGs | Over in a real window |
+| Peak `VmHWM` walking 20 PRs with `2880×1800` captures, `--realtime` | `< 200 MiB` | `214.4 MiB` in a real window (`237.0` before CPU-boot deferral, `281.9` before #120; `204.5 MiB` pre-walk, `RssAnon` `62.8 MiB`, `PSS` `~153 MiB`) and `170.9` to `185.4 MiB` without one, with ~20 MiB PNGs | Over in a real window (driver + ICD + Rune floor) |
 | Stripped release binary size | `< 38 MiB` | `34.56 MiB` | Pass |
 | `shoot::open` (`2880×1800` PNG) | `< 20 ms` | `15.94 ms` | Pass |
 | `shoot::changed` (`2880×1800`) | `< 4.0 ms` | `0.96–2.47 ms` before it followed what moved. It now takes 2 to 3 times as long, compared on a busy machine | Not measured again on a quiet machine. Only `twoup add` calls it |

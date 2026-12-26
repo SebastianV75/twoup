@@ -2488,6 +2488,56 @@ fn captures_waiting_at_launch_are_decoded_at_the_size_of_the_window() {
 }
 
 #[test]
+fn captures_wait_for_cpu_boot_to_hand_over_or_settle() {
+    let dir = Dir::new("cpu-boot-wait");
+    let png = dir.0.join("shot.png");
+    let (w, h) = (320, 200);
+    std::fs::write(&png, rune::encode_png_rgba8(w, h, &page(w, h, &[[20, 20, 40, 40]]).rgba).unwrap()).unwrap();
+    let png = png.to_str().unwrap();
+    dir.add(&["--before", png, "--after", png]).unwrap();
+
+    for settle_to_gpu in [true, false] {
+        let mut app = App::new();
+        app.root = dir.0.clone();
+        let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w2 = woke.clone();
+        app.wake = Some(Arc::new(move || w2.store(true, std::sync::atomic::Ordering::SeqCst)));
+        let (tx, rx) = channel();
+        app.arrivals = Some(rx);
+        tx.send(inbox::load_all(&dir.0)).unwrap();
+
+        let mut rt = Runtime::new(app, view::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.poll = Some(poll);
+        rt.set_renderer_kind(rune::RendererKind::Cpu);
+        settle(&mut rt);
+
+        assert!(rt.state.cpu_boot.get(), "still booting on CPU");
+        assert_eq!(rt.state.scale.get(), 0.0);
+        assert!(rt.state.shots.iter().all(Option::is_none), "open captures wait for handover");
+        assert!(rt.state.thumbs.borrow().is_empty(), "row thumbnails wait for handover");
+        assert!(rt.state.files.borrow().is_empty(), "no PNG read during CPU boot");
+
+        woke.store(false, std::sync::atomic::Ordering::SeqCst);
+        if settle_to_gpu {
+            rt.set_renderer_kind(rune::RendererKind::Gpu);
+            rt.set_render_tier(Some(rune::RenderTier::HardwareGpu));
+        } else {
+            rt.set_render_tier(Some(rune::RenderTier::SoftwareCpu));
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst), "handover wakes poll to load shots");
+        settle(&mut rt);
+        wait_for_shots(&mut rt.state);
+        settle(&mut rt);
+
+        assert!(!rt.state.cpu_boot.get());
+        assert_eq!(rt.state.scale.get(), 1.0);
+        assert!(rt.state.shots.iter().all(Option::is_some), "captures load once settled");
+        assert!(!rt.state.thumbs.borrow().is_empty(), "thumbnails load once settled");
+    }
+}
+
+#[test]
 fn every_row_shows_its_before_and_after_and_lets_go_of_what_left() {
     let dir = Dir::new("thumbs");
     let png = |name: &str, x: u32| {

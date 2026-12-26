@@ -387,7 +387,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let t = theme(dark);
     let k = &s.kits[dark as usize];
     let (w, h) = cx.window_size();
-    s.scale.set(cx.env().scale);
+    let cpu_boot = cx.renderer_kind().is_cpu() && cx.render_tier().is_none();
+    s.observe_renderer(cx.env().scale, cpu_boot);
     cx.press_on_return();
     cx.focus_ring(2.0, 2.0, t.ring);
     let list_y = cx.window_layout_with("list", |r| r[1]).unwrap_or(0.0);

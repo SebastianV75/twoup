@@ -358,8 +358,10 @@ pub struct App {
     /// Came in while the window was open and hasn't been opened yet.
     pub arrived: HashSet<usize>,
     /// Last observed window scale factor, used to decode captures at display resolution. Zero
-    /// until the first frame.
+    /// until the first frame, and held at zero while Rune is still handing over from `CpuPainter`.
     pub scale: Cell<f32>,
+    /// The window is drawing its first frames on the CPU while waiting for the GPU to attach.
+    pub cpu_boot: Cell<bool>,
     pub list_cache: RefCell<ListCache>,
     pub kits: [Kit; 2],
 }
@@ -456,6 +458,7 @@ impl App {
             note_scrolls: Cell::new(false),
             arrived: HashSet::new(),
             scale: Cell::new(0.0),
+            cpu_boot: Cell::new(false),
             list_cache: RefCell::new(ListCache::default()),
             kits: [theme::kit(false), theme::kit(true)],
         };
@@ -1692,6 +1695,20 @@ impl App {
         self.shots[1].is_some() && self.size_shown() > self.shots_size
     }
 
+    /// Records the window's scale once the renderer has handed over from CPU boot (or settled on
+    /// CPU). While CPU boot is in progress, holding off capture decoding avoids overlapping a
+    /// large PNG decode with the software painter's threads, framebuffer and GPU handover.
+    pub fn observe_renderer(&self, scale: f32, cpu_boot: bool) {
+        self.cpu_boot.set(cpu_boot);
+        if cpu_boot {
+            return;
+        }
+        let was = self.scale.replace(scale);
+        if was == 0.0 && self.shots_wait && let Some(wake) = self.wake.as_ref() {
+            wake();
+        }
+    }
+
     /// `poll` runs before the frame that learns how large the window is. This asks for another one:
     /// a window that is maximized in one step may not get it otherwise.
     pub fn ask_to_grow(&self) {
@@ -2491,7 +2508,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     let asked = s.read_on();
     let grown = s.grow_shots();
-    if s.shots_wait {
+    if s.shots_wait && !s.cpu_boot.get() {
         tx.wake_after(Duration::ZERO);
     }
     // The rows are only drawn again when something in them changes. Checked after arrivals, news
