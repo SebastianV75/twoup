@@ -260,6 +260,12 @@ impl Pull {
         self.number == number && (repo.eq_ignore_ascii_case(&self.repo) || self.called(repo) && (is(&self.repo) || self.from.as_deref().is_some_and(is)))
     }
 
+    /// Whether it can't be told if a story is about this one, by a list that doesn't say which fork each
+    /// comes from: only the name and the number are the same.
+    pub fn unsure(&self, repo: &str, owner: Option<&str>, number: u32) -> bool {
+        self.number == number && self.called(repo) && !self.named(repo, owner, number)
+    }
+
     /// Whether `repo` is its repository without the owner.
     fn called(&self, repo: &str) -> bool {
         self.repo.rsplit('/').next().is_some_and(|short| repo.eq_ignore_ascii_case(short))
@@ -341,6 +347,9 @@ pub struct Inbox {
     pub more: u32,
     /// What GitHub refused to list, in its words.
     pub refused: Option<String>,
+    /// Whether it was asked which fork each comes from. Not in a list kept by an earlier version.
+    #[serde(default)]
+    pub forks: bool,
 }
 
 pub struct Check {
@@ -598,18 +607,25 @@ impl Gh {
         Ok((listed(&a.body)?, a.until))
     }
 
-    /// What each of these is now, by repository and number, and until when to leave GitHub alone. Nothing
-    /// for one it doesn't tell about.
-    fn states(&self, of: &[(String, u32)]) -> Result<(Vec<Option<State>>, Option<u64>), Trouble> {
+    /// Where each of these is and what it is now, and until when to leave GitHub alone. Nothing for one it
+    /// doesn't tell about.
+    fn states(&self, of: &[Sought]) -> Result<(Vec<Option<(String, State)>>, Option<u64>), Trouble> {
         let mut query = "query states {".to_owned();
-        for (i, (repo, number)) in of.iter().enumerate() {
+        for (i, Sought { repo, number, sent }) in of.iter().enumerate() {
             // The names go into the query, so nothing else may.
             let (owner, name) = repo.split_once('/').filter(|_| own_name(repo)).ok_or_else(odd_name)?;
-            query += &format!(" p{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ pullRequest(number: {number}) {{ state }} }}");
+            query += &match sent {
+                None => format!(" p{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ pullRequest(number: {number}) {{ state }} }}"),
+                Some(_) => format!(" o{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ nameWithOwner pullRequest(number: {number}) {{ state closedAt }} parent {{ nameWithOwner pullRequest(number: {number}) {{ state closedAt headRepository {{ nameWithOwner }} }} }} }}"),
+            };
         }
         let a = self.api(&["graphql", "--raw-field", &format!("query={query} }}")])?;
         let v: Value = serde_json::from_str(&a.body).map_err(|_| Trouble::Other("the answer could not be read".into()))?;
-        Ok(((0..of.len()).map(|i| state(&v["data"][format!("p{i}")]["pullRequest"])).collect(), a.until))
+        let is = |(i, s): (usize, &Sought)| match s.sent {
+            None => Some((s.repo.clone(), state(&v["data"][format!("p{i}")]["pullRequest"])?)),
+            Some(sent) => sent_from(&v["data"][format!("o{i}")], sent),
+        };
+        Ok((of.iter().enumerate().map(is).collect(), a.until))
     }
 
     /// Asks `query` about a pull request, and until when to leave GitHub alone.
@@ -756,7 +772,7 @@ fn listed(body: &str) -> Result<Inbox, Trouble> {
     };
     // Files that didn't come leave no pull request out, and each one says so itself.
     let error = v["errors"].as_array().into_iter().flatten().find(|e| !e["path"].as_array().is_some_and(|p| p.iter().any(|at| at == "files")));
-    let mut i = Inbox { login: login.into(), read: now(), refused: error.map(|e| short(e["message"].as_str().unwrap_or("something was left out"), 120)), ..Inbox::default() };
+    let mut i = Inbox { login: login.into(), read: now(), refused: error.map(|e| short(e["message"].as_str().unwrap_or("something was left out"), 120)), forks: true, ..Inbox::default() };
     for part in ["mine", "asked"] {
         let Some(nodes) = v["data"][part]["nodes"].as_array() else {
             // Taking this for an empty list would make every PR in it disappear.
@@ -880,6 +896,32 @@ fn state(p: &Value) -> Option<State> {
         "CLOSED" => Some(State::Closed),
         _ => None,
     }
+}
+
+/// A pull request to ask about.
+struct Sought {
+    repo: String,
+    number: u32,
+    /// Only the repository its evidence was sent from is known, and this is when. See [`sent_from`].
+    sent: Option<u64>,
+}
+
+/// The pull request that evidence sent from the repository `v` at `sent` is about, if that is certain.
+/// GitHub answers with the name a repository has now, also when asked by an older one.
+fn sent_from(v: &Value, sent: u64) -> Option<(String, State)> {
+    let (here, parent) = (v["nameWithOwner"].as_str()?, &v["parent"]);
+    let whole = |of: &Value| of["nameWithOwner"].as_str().map(str::to_owned);
+    let (own, theirs) = (&v["pullRequest"], &parent["pullRequest"]);
+    let from_here = theirs["headRepository"]["nameWithOwner"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(here));
+    let (repo, p) = match (own.is_object(), theirs.is_object()) {
+        (true, false) => (here.to_owned(), own),
+        // One of a fork goes to the original, unless the fork has another one with that number.
+        (false, true) if from_here => (whole(parent)?, theirs),
+        _ => return None,
+    };
+    let state = state(p)?;
+    // One that was over by then is only called the same: evidence is sent about an open one.
+    (state == State::Open || p["closedAt"].as_str().and_then(seconds)? >= sent).then_some((repo, state))
 }
 
 fn warnings(p: &Value) -> Option<Vec<Warning>> {
@@ -1504,6 +1546,15 @@ pub fn known(root: &Path, repo: &str, owner: Option<&str>, number: u32) -> Resul
     }
 }
 
+/// The pull request that may be the one of a story, until a list says which fork each comes from.
+pub fn unsure(root: &Path, repo: &str, owner: Option<&str>, number: u32) -> Option<Pull> {
+    let i: Inbox = read(&root.join("github/inbox.json")).filter(|i: &Inbox| !i.forks)?;
+    if i.pulls.iter().any(|p| p.named(repo, owner, number)) {
+        return None;
+    }
+    i.pulls.into_iter().find(|p| p.unsure(repo, owner, number))
+}
+
 /// What the list said last about a pull request: the commit it is at, or nothing if it isn't there.
 /// An error if it can't be told, because there is no list or it isn't whole.
 pub fn head(root: &Path, repo: &str, owner: Option<&str>, number: u32) -> Result<Option<String>, ()> {
@@ -1631,13 +1682,14 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
                     // Another account may not be allowed to read what this one was.
                     forget(dir, &Inbox::default());
                 }
+                // Before the list is kept: a request that waits for it needs to know if what isn't in it is open.
+                if let (None, Some(gh), Some(root)) = (until, gh(), dir.parent()) {
+                    pace.until = follow(root, &gh, &i, last.as_ref());
+                }
                 if private(dir).is_ok() {
                     let _ = keep(dir, "inbox.json", &i);
                 }
                 forget(dir, &i);
-                if let (None, Some(gh), Some(root)) = (until, gh(), dir.parent()) {
-                    pace.until = follow(root, &gh, &i, last.as_ref());
-                }
                 last = Some(i.clone());
                 News::Inbox(i)
             }
@@ -1664,10 +1716,11 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
 fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> {
     const AT_ONCE: usize = 50;
     let all = inbox::everything(root);
-    let stories = all.stories.iter().filter(|(_, d)| d.as_ref().is_none_or(|d| d.verdict == Verdict::Changes)).map(|(s, _)| (s.repo.as_str(), s.owner.as_deref(), s.pr));
+    let stories = all.stories.iter().filter(|(_, d)| d.as_ref().is_none_or(|d| d.verdict == Verdict::Changes)).map(|(s, _)| (s.repo.as_str(), s.owner.as_deref().map(|o| (o, s.added)), s.pr));
     let asked = all.asked.iter().filter(|(_, d)| d.verdict == Verdict::Changes).filter_map(|(pr, d)| Some((d.repo.as_deref()?, None, *pr)));
     let mut todo = Vec::new();
-    for (repo, owner, pr) in stories.chain(asked) {
+    for (repo, sent, pr) in stories.chain(asked) {
+        let owner = sent.map(|(o, _)| o);
         let dir = inbox::folder(root, repo, pr);
         let was = inbox::there(&dir).filter(|t| crate::wake::same_repo(&t.repo, repo));
         if i.pulls.iter().any(|p| p.named(repo, owner, pr)) {
@@ -1688,20 +1741,28 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> 
             Some(p.repo.clone())
         };
         let whole = was.as_ref().map(|t| t.repo.clone()).or_else(|| own_name(repo).then(|| repo.to_owned())).or_else(known);
-        if let Some(whole) = whole.filter(|r| own_name(r)) {
-            todo.push((dir, was.map(|t| t.state), (whole, pr)));
+        let sought = match (whole, sent) {
+            (Some(repo), _) => Some(Sought { repo, number: pr, sent: None }),
+            (None, Some((owner, at))) => Some(Sought { repo: owner.to_owned(), number: pr, sent: Some(at) }),
+            _ => None,
+        };
+        if let Some(sought) = sought.filter(|s| own_name(&s.repo)) {
+            todo.push((dir, repo, was.map(|t| t.state), sought));
         }
     }
-    for some in todo.chunks(AT_ONCE) {
-        let of: Vec<_> = some.iter().map(|t| t.2.clone()).collect();
+    while !todo.is_empty() {
+        let some: Vec<_> = todo.drain(..todo.len().min(AT_ONCE)).collect();
+        let (places, of): (Vec<_>, Vec<_>) = some.into_iter().map(|(dir, repo, was, s)| ((dir, repo, was), s)).unzip();
         let (states, until) = match gh.states(&of) {
             Ok(v) => v,
             Err(Trouble::Limited(u)) => return Some(u),
             Err(_) => return None,
         };
-        for ((dir, was, (repo, _)), state) in some.iter().zip(states) {
-            if let Some(state) = state.filter(|s| *s != was.unwrap_or(State::Open)) {
-                let _ = inbox::keep_there(dir, &There { repo: repo.clone(), state, since: now() });
+        for (((dir, name, was), s), (repo, state)) in places.iter().zip(&of).zip(states).filter_map(|(t, now)| Some((t, now?))) {
+            // The first time, where it is is news too. Under another name it couldn't be found again.
+            let found = s.sent.is_some() && crate::wake::same_repo(&repo, name);
+            if found || s.sent.is_none() && state != was.unwrap_or(State::Open) {
+                let _ = inbox::keep_there(dir, &There { repo, state, since: now() });
             }
         }
         if until.is_some() {

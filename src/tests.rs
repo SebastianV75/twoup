@@ -1765,7 +1765,7 @@ fn a_request_in_other_capitals_or_short_name_while_add_is_saving_is_never_lost()
     inbox::keep(
         &gh,
         "inbox.json",
-        &crate::github::Inbox { login: "me".into(), read: 0, pulls: vec![pull("Acme/App"), pull("Beta/App")], more: 0, refused: None },
+        &crate::github::Inbox { login: "me".into(), read: 0, pulls: vec![pull("Acme/App"), pull("Beta/App")], more: 0, refused: None, forks: true },
     )
     .unwrap();
     inbox::answer(&inbox::folder(&dir.0, "Acme/App", 5), Some(&about_five(Some("Acme/App"), 0, &["Bigger"]))).unwrap();
@@ -3351,7 +3351,7 @@ mod delicate {
     }
 
     fn list(pulls: Vec<Pull>, read: u64) -> News {
-        News::Inbox(Inbox { login: "me".into(), read, pulls, more: 0, refused: None })
+        News::Inbox(Inbox { login: "me".into(), read, pulls, more: 0, refused: None, forks: true })
     }
 
     fn at(s: &App, number: u32) -> usize {

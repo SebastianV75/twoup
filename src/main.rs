@@ -775,11 +775,20 @@ impl App {
                 }
                 self.end(at);
             } else {
+                let bare = self.unsure_row(&n);
                 self.arrived.insert(self.prs.len());
                 self.stories.push(n);
                 self.places.push(self.prs.len());
                 self.add(pr, status, asked);
-                self.end(self.prs.len() - 1);
+                let at = self.prs.len() - 1;
+                self.end(at);
+                if let Some(bare) = bare {
+                    self.github.details.remove(&bare);
+                    self.place(bare, None);
+                    if self.sel == bare {
+                        self.open(at);
+                    }
+                }
             }
         }
         if self.github.examples && self.stories.iter().any(|s| s.revision > 0) {
@@ -1045,6 +1054,14 @@ impl App {
     fn row_named(&self, s: &Story) -> Option<usize> {
         let mut rows = (0..self.prs.len()).filter(|&at| self.on_github(at).is_some_and(|g| g.named(&s.repo, s.owner.as_deref(), s.pr)));
         rows.next().filter(|&at| rows.next().is_none() && self.story(at).is_none())
+    }
+
+    /// The row on GitHub that a story may be about, while the list doesn't say which fork each comes from.
+    /// Not one the person is already answering.
+    fn unsure_row(&self, s: &Story) -> Option<usize> {
+        self.github.inbox.as_ref().filter(|i| !i.forks)?;
+        let busy = |at: usize| self.drafts.contains_key(&at) || self.composing && self.sel == at || self.outbox.of(at).is_some() || self.status[at] == Status::Agent;
+        (0..self.prs.len()).find(|&at| self.on_github(at).is_some_and(|g| g.unsure(&s.repo, s.owner.as_deref(), s.pr)) && self.story(at).is_none() && !busy(at))
     }
 
     /// Draws a row again from what is known now: its story, and `g` if it is open on GitHub.
@@ -1382,7 +1399,7 @@ impl App {
         if std::mem::take(&mut self.github.trying) && now.pulls.is_empty() {
             self.news = Some(now.refused.as_ref().map_or("Still nothing for you on GitHub".into(), |r| format!("Tried again. GitHub left some out: {r}")));
         }
-        let mut read = (self.sel, self.listed());
+        let read = (self.sel, self.listed());
         self.github.examples &= now.pulls.is_empty();
         self.show_samples(self.github.examples);
         for at in PRS.len()..self.prs.len() {
@@ -1401,17 +1418,8 @@ impl App {
                 let t = s.story(row)?;
                 (pulls.iter().filter(|o| about(t, o)).count() == 1).then_some(row)
             };
-            // A list kept by an earlier version doesn't say which fork this comes from, so the evidence sent
-            // from there was apart until now.
-            let bare = of(self, false).filter(|&at| p.from.is_some() && self.on_github(at).is_some_and(|g| g.from.is_none()) && self.story(at).is_none() && self.outbox.of(at).is_none());
-            if let Some((at, row)) = bare.zip(told(self)) {
-                self.github.details.remove(&at);
-                self.place(at, None);
-                self.place(row, Some(p));
-                if self.sel == at {
-                    self.open(row);
-                    read.0 = row;
-                }
+            // Its evidence may be apart until the next list. Two rows for the same one would take two answers.
+            if !now.forks && of(self, false).is_none() && told(self).is_none() && self.stories.iter().any(|t| t.revision > 0 && p.unsure(&t.repo, t.owner.as_deref(), t.pr)) {
                 continue;
             }
             if let Some(at) = of(self, false).or_else(|| told(self)).or_else(|| of(self, true)) {
@@ -1581,7 +1589,9 @@ impl App {
         }
         let _lock = inbox::lock(&self.root, "drafts.lock").ok()?;
         let mut all = self.drafts_there();
-        let (ticked, note) = all.remove(&key)?;
+        // It may have been written before the list said whose the evidence is.
+        let apart = || self.story(self.sel).map(|s| format!("{}-{}", s.repo, s.pr));
+        let (ticked, note) = all.remove(&key).or_else(|| all.remove(&apart()?))?;
         // If it can't be changed, it only offers the same words again another day.
         let _ = if all.is_empty() { std::fs::remove_file(at) } else { inbox::keep(&self.root, "drafts.json", &all) };
         // By name: there may be others since. A new one starts ticked, as always.

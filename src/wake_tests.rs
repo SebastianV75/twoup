@@ -513,7 +513,16 @@ fn sent_from(name: &str, owner: &str, listed: &str, from: &str) -> (Box5, PathBu
 fn list_5(b: &Box5, listed: &str, from: &str, head: &str) {
     let pull = github::Pull { repo: listed.into(), from: Some(from.into()), number: 5, head_sha: head.into(), mine: true, ..b.0.inbox().pulls[0].clone() };
     fs::create_dir_all(b.root().join("github")).unwrap();
-    keep(&b.root().join("github"), "inbox.json", &github::Inbox { read: now(), pulls: vec![pull], ..Default::default() }).unwrap();
+    keep(&b.root().join("github"), "inbox.json", &github::Inbox { read: now(), pulls: vec![pull], forks: true, ..Default::default() }).unwrap();
+}
+
+/// The same list as an earlier version kept it.
+fn older_5(b: &Box5, listed: &str, head: &str) {
+    list_5(b, listed, "", head);
+    let at = b.root().join("github");
+    let i: github::Inbox = read(&at.join("inbox.json")).unwrap();
+    let pulls = i.pulls.into_iter().map(|p| github::Pull { from: None, ..p }).collect();
+    keep(&at, "inbox.json", &github::Inbox { forks: false, read: 1, pulls, ..i }).unwrap();
 }
 
 fn ask_shop(dir: &Path, head: Option<&str>) -> Decision {
@@ -561,6 +570,52 @@ fn a_request_that_was_read_stands_whatever_another_owner_pushes() {
         cli::add_from(&again, b.root(), Some("Ana/shop"), &mut io::sink()).unwrap();
         assert!(cli::look(b.root(), "shop", 5, None).unwrap().is_none(), "{head:?}");
     }
+}
+
+#[test]
+fn a_request_from_before_updating_waits_until_the_list_says_whose_it_is() {
+    // From the fork it was sent from, or only called the same. Then GitHub may have said how its own is.
+    let cases = [("Ana/shop", None, Some("of-bob")), ("Bob/shop", Some(github::State::Open), Some("of-ana")), ("Bob/shop", None, None)];
+    for (n, (from, found, to)) in cases.into_iter().enumerate() {
+        let listed = "Bob/shop";
+        let (b, dir) = sent_from(&format!("older-sent-{n}"), "Ana/shop", listed, from);
+        older_5(&b, listed, "abc");
+        let d = ask_shop(&dir, Some("abc"));
+        later(WAIT);
+        b.round();
+        // Also without network for hours.
+        later(PATIENCE * 10);
+        b.round();
+        assert_eq!((b.times(), state(&dir, &d)), (0, Some(State::Waiting)), "{to:?}");
+        if let Some(state) = found {
+            inbox::keep_there(&dir, &inbox::There { repo: "Ana/shop".into(), state, since: now() }).unwrap();
+        }
+        list_5(&b, listed, from, "abc");
+        b.round();
+        if let Some(to) = to {
+            assert!(b.sent().starts_with(&format!("to {to}\n")), "{}", b.sent());
+        } else {
+            // This late, nobody knows if it is still open.
+            assert_eq!(b.times(), 0);
+            assert!(matches!(state(&dir, &d), Some(State::Failed(why)) if why.contains("could not find it on GitHub")));
+        }
+    }
+}
+
+#[test]
+fn a_request_read_before_the_list_says_whose_it_is_isnt_answered_by_an_older_push() {
+    let (b, dir) = sent_from("older-read", "Ana/shop", "Bob/shop", "Ana/shop");
+    // The person looked at one commit, and there was another when the agent read it.
+    older_5(&b, "Bob/shop", "abc1");
+    let d = ask_shop(&dir, Some("abc"));
+    let args = ["--repo", "shop", "--pr", "5"].map(String::from);
+    cli::hand_over_from(&args, b.root(), Some("Ana/shop"), &mut io::sink(), &mut io::sink()).unwrap();
+    let counts = || cli::look(b.root(), "shop", 5, None).unwrap().unwrap().1.counts(&d);
+    assert!(counts());
+    list_5(&b, "Bob/shop", "Ana/shop", "abc1");
+    assert!(counts(), "that push was there already");
+    list_5(&b, "Bob/shop", "Ana/shop", "abc2");
+    assert!(!counts(), "this one came after");
 }
 
 #[test]

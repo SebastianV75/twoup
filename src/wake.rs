@@ -6,7 +6,7 @@
 //! `wake.json` next to the answer, so each answer goes out once at most, whatever is closed or fails.
 
 use crate::answer::{self, Got};
-use crate::inbox::{Decision, Story, Verdict, keep, now, read};
+use crate::inbox::{self, Decision, Story, Verdict, keep, now, read};
 use crate::{cli, github};
 use rune::Waker;
 use serde::{Deserialize, Serialize};
@@ -250,7 +250,9 @@ fn first_got(n: &mut Note, at: Option<String>) {
 /// the author got the request on GitHub.
 pub fn commit(root: &Path, dir: &Path, d: &Decision) -> Option<String> {
     let of = about(dir, d)?;
-    let pull = github::known(root, &whole(root, &of, d)?, None, of.pr).ok().flatten()?;
+    // If that one turns out to be another, its commit is none of this one, and says nothing.
+    let maybe = github::unsure(root, &of.repo, of.owner.as_deref(), of.pr);
+    let pull = maybe.or_else(|| github::known(root, &whole(root, &of, d)?, None, of.pr).ok().flatten())?;
     pull.mine.then_some(pull.head_sha)
 }
 
@@ -606,6 +608,12 @@ fn fresh(root: &Path, n: &Note, began: u64) -> Result<bool, String> {
     if now() > began.max(n.due) + PATIENCE { Err("Twoup could not read GitHub to see if it is still open".into()) } else { Ok(false) }
 }
 
+/// Whether GitHub said that the pull request of evidence sent from a known repository is open, when only
+/// one that is called the same is in the list.
+fn found_open(dir: &Path, of: &About) -> bool {
+    of.owner.is_some() && inbox::there(dir).is_some_and(|t| t.state == github::State::Open)
+}
+
 /// Goes through every pull request once. Only who has the lock of [`watch`] may do this.
 fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
     for dir in folders_in(root) {
@@ -626,8 +634,12 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
                 }
             }
             let about = about(&dir, &n.answer);
+            // The next list says whose thread this is for. Without GitHub there won't be one.
+            if !github::off() && about.as_ref().is_some_and(|of| github::unsure(root, &of.repo, of.owner.as_deref(), of.pr).is_some()) {
+                continue;
+            }
             // The list may be incomplete, and it could have been merged since.
-            if (n.since > 0 || now() > n.due + STALE) && n.answer.head.is_some() && about.as_ref().is_some_and(|of| github::head(root, &of.repo, of.owner.as_deref(), of.pr).is_err()) {
+            if (n.since > 0 || now() > n.due + STALE) && n.answer.head.is_some() && about.as_ref().is_some_and(|of| github::head(root, &of.repo, of.owner.as_deref(), of.pr).is_err() && !found_open(&dir, of)) {
                 let _ = edit(&dir, |v| set(v, &n.answer, &State::Waiting, State::Failed("Twoup could not find it on GitHub to see if it is still open".into())));
                 continue;
             }
