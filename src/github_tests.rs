@@ -1418,6 +1418,133 @@ fn a_short_name_joins_nothing_when_one_of_two_is_taken() {
     assert_eq!((s.stories.len(), s.count(None)), (2, 5), "it could be about the other one");
 }
 
+/// The same, from a checkout of `owner`.
+fn send_from(fake: &Fake, owner: Option<&str>, load: &str) {
+    let args = ["--repo", "twoup", "--pr", "4", "--title", "From the agent", "--agent", "Ada", "--metric", load];
+    crate::cli::add_from(&args.map(String::from), &fake.0, owner, &mut io::sink()).unwrap();
+}
+
+/// The recorded list, with #4 made from `from`.
+fn from_fork(from: Option<&str>) -> String {
+    let mut v: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+    v["data"]["mine"]["nodes"][0]["headRepository"] = from.map_or(Value::Null, |r| json!({ "nameWithOwner": r }));
+    v.to_string()
+}
+
+#[test]
+fn evidence_from_another_owner_stays_apart_and_from_a_fork_joins() {
+    const HERE: &str = "SebastianV75/twoup";
+    let cases = [
+        // Sent from, made from, and whether they are the same.
+        (Some("acme/twoup"), Some(HERE), false),
+        (Some("acme/twoup"), Some("someone/twoup"), false),
+        (Some("acme/twoup"), None, false),
+        (Some(HERE), Some(HERE), true),
+        (Some("sebastianv75/TWOUP"), Some(HERE), true),
+        (Some("me/twoup"), Some("me/twoup"), true),
+        (Some("Me/Twoup"), Some("me/twoup"), true),
+        (Some(HERE), Some("me/twoup"), true),
+        // Before Twoup wrote down where it was sent from.
+        (None, Some(HERE), true),
+        (None, Some("me/twoup"), true),
+        (None, None, true),
+    ];
+    for (n, (owner, from, joins)) in cases.into_iter().enumerate() {
+        for story_first in [true, false] {
+            let what = format!("{owner:?} {from:?} {story_first}");
+            let fake = Fake::new(&format!("owner-{n}-{story_first}"));
+            fake.set("inbox.json", &from_fork(from));
+            send_from(&fake, owner, "Load,900,300,ms");
+            let mut s = fake.app();
+            if story_first {
+                s.receive(inbox::load_all(&fake.0));
+            }
+            look(&fake, &mut s);
+            s.receive(inbox::load_all(&fake.0));
+            assert_eq!((s.count(None), s.story(row(&s, 4)).is_some()), (if joins { 3 } else { 4 }, joins), "{what}");
+
+            // It leaves the list, which is when the window writes down whose it was.
+            let mut left: Value = serde_json::from_str(&from_fork(from)).unwrap();
+            left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+            fake.set("inbox.json", &left.to_string());
+            fake.set("states.json", r#"{"data":{"p0":{"pullRequest":{"state":"MERGED"}}}}"#);
+            look(&fake, &mut s);
+            let there = inbox::there(&inbox::folder(&fake.0, "twoup", 4)).map(|t| (t.repo, t.state));
+            assert_eq!(there, joins.then(|| (HERE.to_owned(), State::Merged)), "{what}");
+        }
+    }
+}
+
+#[test]
+fn with_two_of_that_name_evidence_joins_the_one_it_was_sent_from() {
+    let fake = Fake::new("two-owned");
+    send_from(&fake, Some("someone/twoup"), "Load,900,300,ms");
+    let mut i = fake.inbox();
+    i.pulls.push(Pull { repo: "someone/twoup".into(), from: Some("someone/twoup".into()), ..i.pulls[0].clone() });
+    let mut s = opened(&fake);
+    s.hear(News::Inbox(i));
+    let with: Vec<_> = (0..s.prs.len()).filter(|&at| s.story(at).is_some()).map(|at| s.prs[at].repo).collect();
+    assert_eq!((with, s.count(None)), (vec!["someone/twoup"], 4));
+}
+
+#[test]
+fn evidence_from_a_fork_joins_once_an_older_list_is_read_again() {
+    for open_it in [false, true] {
+        let fake = Fake::new(&format!("older-list-{open_it}"));
+        send_from(&fake, Some("me/twoup"), "Load,900,300,ms");
+        let mut i = fake.inbox();
+        // As an earlier version kept it.
+        i.pulls[0].from = None;
+        let mut s = opened(&fake);
+        s.hear(News::Inbox(i.clone()));
+        assert_eq!(s.count(None), 4);
+        let bare = row(&s, 4);
+        if open_it {
+            s.open(bare);
+        }
+        s.hear(News::Inbox(i.clone()));
+        assert_eq!(s.count(None), 4, "nothing new was said");
+        i.pulls[0].from = Some("me/twoup".into());
+        for _ in 0..2 {
+            s.hear(News::Inbox(i.clone()));
+            let at = row(&s, 4);
+            assert_eq!((s.count(None), s.story(at).is_some(), s.group(bare)), (3, true, None));
+            assert!(!open_it || s.sel == at && s.news.is_none(), "{:?}", s.news);
+        }
+    }
+}
+
+#[test]
+fn a_pull_request_keeps_the_fork_it_came_from_after_that_is_deleted() {
+    let fake = Fake::new("fork-gone");
+    send_from(&fake, Some("me/twoup"), "Load,900,300,ms");
+    fake.set("inbox.json", &from_fork(Some("me/twoup")));
+    look(&fake, &mut opened(&fake));
+    fake.set("inbox.json", &from_fork(None));
+    look(&fake, &mut opened(&fake));
+    let mut s = opened(&fake);
+    look(&fake, &mut s);
+    assert!(s.story(row(&s, 4)).is_some());
+}
+
+#[test]
+fn a_short_name_that_comes_back_from_another_owner_leaves_the_row_it_had() {
+    for between in [true, false] {
+        let fake = Fake::new(&format!("comes-back-{between}"));
+        send_from(&fake, Some("SebastianV75/twoup"), "Load,900,300,ms");
+        let mut s = opened(&fake);
+        s.hear(News::Inbox(fake.inbox()));
+        assert!(s.story(row(&s, 4)).is_some());
+        fs::remove_dir_all(inbox::folder(&fake.0, "twoup", 4)).unwrap();
+        if between {
+            s.receive(inbox::load_all(&fake.0));
+        }
+        send_from(&fake, Some("acme/twoup"), "Load,8,3,ms");
+        s.receive(inbox::load_all(&fake.0));
+        assert_eq!((s.story(row(&s, 4)).is_none(), s.count(None)), (true, 4), "{between}");
+    }
+}
+
 #[test]
 fn an_answer_goes_to_the_story_that_is_shown() {
     let fake = Fake::new("answer");

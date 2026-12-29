@@ -475,7 +475,8 @@ fn a_name_without_its_owner_reaches_nobody_elses_thread() {
     git(&there, &["remote", "add", "origin", "git@github.com:Ana/shop.git"]);
     learn(b.root(), "shop", &there).unwrap();
     let d = Decision { revision: 1, verdict: Verdict::Changes, requests: Vec::new(), head: None, repo: None, merged: false, only: Vec::new() };
-    let known = |head: Option<&str>| whole(b.root(), "shop", 5, &Decision { head: head.map(String::from), ..d.clone() });
+    let shop = About { repo: "shop".into(), owner: None, pr: 5 };
+    let known = |head: Option<&str>| whole(b.root(), &shop, &Decision { head: head.map(String::from), ..d.clone() });
     assert_eq!(known(None).as_deref(), Some("ana/shop"));
     // Someone else's of the same name and number is the one in the list of GitHub.
     let pull = github::Pull { repo: "Bob/shop".into(), number: 5, head_sha: "abc".into(), ..b.0.inbox().pulls[0].clone() };
@@ -489,6 +490,95 @@ fn a_name_without_its_owner_reaches_nobody_elses_thread() {
     }
     learn(b.root(), "bob/shop", &there).unwrap();
     assert_eq!(known(None), None);
+}
+
+/// The evidence of a `shop` #5 sent from a checkout of `owner`, and the list with only `listed` #5, whose
+/// commits are in `from`.
+fn sent_from(name: &str, owner: &str, listed: &str, from: &str) -> (Box5, PathBuf) {
+    let b = Box5::new(name);
+    fs::remove_dir_all(b.dir()).unwrap();
+    // Both have a checkout here, and a thread that made its #5.
+    keep(b.root(), PROJECTS, &Projects::from([("ana/shop".into(), vec![b.root().to_owned()]), ("bob/shop".into(), vec![b.root().to_owned()])])).unwrap();
+    let thread = |id: &str, repo: &str| format!(r#"{{"threadId":"{id}","pullRequests":[{{"repository":"{repo}","number":5,"url":"https://github.com/{repo}/pull/5","source":"created"}}]}}"#);
+    b.0.set("threads.json", &format!("[{},{}]", thread("of-ana", "ana/shop"), thread("of-bob", "bob/shop")));
+    let args = ["--repo", "shop", "--pr", "5", "--title", "Pay", "--metric", "Load,8,3,ms"].map(String::from);
+    cli::add_from(&args, b.root(), Some(owner), &mut io::sink()).unwrap();
+    // `add` also learns the checkout these tests run in.
+    keep(b.root(), PROJECTS, &Projects::from([("ana/shop".into(), vec![b.root().to_owned()]), ("bob/shop".into(), vec![b.root().to_owned()])])).unwrap();
+    list_5(&b, listed, from, "abc");
+    let dir = inbox::folder(b.root(), "shop", 5);
+    (b, dir)
+}
+
+fn list_5(b: &Box5, listed: &str, from: &str, head: &str) {
+    let pull = github::Pull { repo: listed.into(), from: Some(from.into()), number: 5, head_sha: head.into(), mine: true, ..b.0.inbox().pulls[0].clone() };
+    fs::create_dir_all(b.root().join("github")).unwrap();
+    keep(&b.root().join("github"), "inbox.json", &github::Inbox { read: now(), pulls: vec![pull], ..Default::default() }).unwrap();
+}
+
+fn ask_shop(dir: &Path, head: Option<&str>) -> Decision {
+    let d = Decision { revision: 1, verdict: Verdict::Changes, requests: vec!["Bigger".into()], head: head.map(String::from), repo: None, merged: false, only: Vec::new() };
+    inbox::answer(dir, Some(&d)).unwrap();
+    d
+}
+
+#[test]
+fn a_request_never_goes_to_whoever_made_the_pull_request_of_another_owner() {
+    // The commit is there if it was asked while an earlier version took one for the other.
+    for (n, head) in [None, Some("abc")].into_iter().enumerate() {
+        let (b, dir) = sent_from(&format!("apart-sent-{n}"), "Ana/shop", "Bob/shop", "Bob/shop");
+        let d = ask_shop(&dir, head);
+        later(WAIT);
+        b.round();
+        assert_eq!((state(&dir, &d), b.times()), (Some(State::Sent), 1), "{head:?}");
+        assert!(b.sent().starts_with("to of-ana\n") && b.sent().contains("Ana/shop#5"), "{}", b.sent());
+        assert_eq!(got_at(&dir, &d), None, "that commit is of the other one");
+    }
+    // Nobody here made it: it stays for `reply`.
+    let (b, dir) = sent_from("apart-nobody", "Eve/shop", "Bob/shop", "Bob/shop");
+    let d = ask_shop(&dir, None);
+    later(WAIT);
+    b.round();
+    assert_eq!(b.times(), 0);
+    assert!(matches!(state(&dir, &d), Some(State::Failed(_))));
+}
+
+#[test]
+fn a_request_that_was_read_stands_whatever_another_owner_pushes() {
+    let args = ["--repo", "shop", "--pr", "5"].map(String::from);
+    for (n, head) in [None, Some("abc"), Some("old")].into_iter().enumerate() {
+        let (b, dir) = sent_from(&format!("apart-read-{n}"), "Ana/shop", "Bob/shop", "Bob/shop");
+        let d = ask_shop(&dir, head);
+        let stands = || cli::look(b.root(), "shop", 5, None).unwrap().is_some_and(|(is, known)| is == d && known.counts(&d) && known.gives(&d));
+        assert!(stands(), "{head:?}");
+        cli::hand_over_from(&args, b.root(), Some("Ana/shop"), &mut io::sink(), &mut io::sink()).unwrap();
+        assert_eq!((got(&dir, &d), got_at(&dir, &d)), (Got::Yes, None), "{head:?}");
+        assert!(stands(), "{head:?}: reading it is not answering it");
+        list_5(&b, "Bob/shop", "Bob/shop", "abc1");
+        assert!(stands(), "{head:?}: that push is of the other one");
+        // New evidence is the answer.
+        let again = ["--repo", "shop", "--pr", "5", "--metric", "Load,8,2,ms"].map(String::from);
+        cli::add_from(&again, b.root(), Some("Ana/shop"), &mut io::sink()).unwrap();
+        assert!(cli::look(b.root(), "shop", 5, None).unwrap().is_none(), "{head:?}");
+    }
+}
+
+#[test]
+fn a_request_about_a_pull_request_from_a_fork_follows_the_original() {
+    for owner in ["Ana/shop", "ana/SHOP", "Bob/shop", "bob/Shop"] {
+        let (b, dir) = sent_from(&format!("fork-{}", owner.replace('/', "-")), owner, "Bob/shop", "Ana/shop");
+        let d = ask_shop(&dir, Some("abc"));
+        let of = about(&dir, &d).unwrap();
+        assert_eq!(whole(b.root(), &of, &d).as_deref(), Some("Bob/shop"), "{owner}");
+        assert_eq!(commit(b.root(), &dir, &d).as_deref(), Some("abc"), "{owner}");
+        later(WAIT);
+        b.round();
+        assert!(b.sent().starts_with("to of-bob\n"), "{owner}: {}", b.sent());
+        let counts = || cli::look(b.root(), "shop", 5, None).unwrap().unwrap().1.counts(&d);
+        assert!(counts(), "{owner}");
+        list_5(&b, "Bob/shop", "Ana/shop", "abc1");
+        assert!(!counts(), "{owner}: a push to it answers");
+    }
 }
 
 #[test]

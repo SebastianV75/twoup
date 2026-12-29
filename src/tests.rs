@@ -1739,6 +1739,7 @@ fn a_request_in_other_capitals_or_short_name_while_add_is_saving_is_never_lost()
     send_five(&dir, "app", "Story").unwrap();
     let pull = |repo: &str| crate::github::Pull {
         repo: repo.into(),
+        from: Some(repo.into()),
         number: 5,
         head_sha: "abc".into(),
         base_sha: String::new(),
@@ -1769,6 +1770,18 @@ fn a_request_in_other_capitals_or_short_name_while_add_is_saving_is_never_lost()
     .unwrap();
     inbox::answer(&inbox::folder(&dir.0, "Acme/App", 5), Some(&about_five(Some("Acme/App"), 0, &["Bigger"]))).unwrap();
     assert_eq!(read_five(&dir, "Acme/App"), "changes\nBigger");
+
+    // One sent from another owner blocks nobody else, and one from the same still does.
+    for (owner, blocks) in [("Acme/App", false), ("beta/app", true)] {
+        let dir = Dir::new(&format!("short-owned-{blocks}"));
+        send_five(&dir, "app", "Story").unwrap();
+        inbox::Story { owner: Some(owner.into()), ..inbox::Story::load(&dir.0, "app", 5).unwrap() }.save(&dir.0).unwrap();
+        let gh = dir.0.join("github");
+        std::fs::create_dir_all(&gh).unwrap();
+        inbox::keep(&gh, "inbox.json", &crate::github::Inbox { pulls: vec![pull("Beta/App")], ..Default::default() }).unwrap();
+        let done = inbox::answer(&inbox::folder(&dir.0, "Beta/App", 5), Some(&about_five(Some("Beta/App"), 0, &["Bigger"])));
+        assert_eq!(done.is_err(), blocks, "{owner}");
+    }
 }
 
 #[test]
@@ -3314,6 +3327,7 @@ mod delicate {
     fn pull(number: u32, files: u32, paths: &[&str], reading: Reading) -> Pull {
         Pull {
             repo: "acme/shop".into(),
+            from: Some("acme/shop".into()),
             number,
             head_sha: "abc".into(),
             base_sha: String::new(),

@@ -41,6 +41,9 @@
     "repository": {
      "nameWithOwner": "acme/shop"
     },
+    "headRepository": {
+     "nameWithOwner": "acme/shop"
+    },
     "commits": {
      "nodes": [
       {

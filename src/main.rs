@@ -707,11 +707,13 @@ impl App {
 
     /// Takes in what the shared folder holds now. Returns whether anything changed.
     pub fn receive(&mut self, now: Vec<Story>) -> bool {
+        // After its folder is deleted, the short name may come back from another repository.
+        let same = |a: &Story, b: &Story| (a.pr, &a.repo, &a.owner) == (b.pr, &b.repo, &b.owner);
         let mut changed = false;
         for i in 0..self.stories.len() {
             let old = &self.stories[i];
             let at = self.places[i];
-            if old.revision > 0 && !now.iter().any(|n| (n.pr, &n.repo) == (old.pr, &old.repo)) {
+            if old.revision > 0 && !now.iter().any(|n| same(n, old)) {
                 // Its folder is gone. Revision 0 lets it come back later.
                 self.stories[i].revision = 0;
                 match self.on_github(at) {
@@ -728,12 +730,12 @@ impl App {
             }
         }
         for n in now {
-            let known = self.stories.iter().position(|o| (o.pr, &o.repo) == (n.pr, &n.repo));
+            let known = self.stories.iter().position(|o| same(o, &n));
             if known.is_some_and(|i| self.stories[i] == n) {
                 continue;
             }
             changed = true;
-            let row = known.map(|i| self.places[i]).or_else(|| self.row_named(&n.repo, n.pr));
+            let row = known.map(|i| self.places[i]).or_else(|| self.row_named(&n));
             let on_github = row.and_then(|at| self.on_github(at));
             let pr = n.to_pr(&self.root);
             let pr = if let Some(g) = on_github { g.dress(pr) } else { pr };
@@ -1040,8 +1042,8 @@ impl App {
     }
 
     /// The row on GitHub an agent's story belongs to. Nothing if two could be meant.
-    fn row_named(&self, repo: &str, number: u32) -> Option<usize> {
-        let mut rows = (0..self.prs.len()).filter(|&at| self.on_github(at).is_some_and(|g| g.named(repo, number)));
+    fn row_named(&self, s: &Story) -> Option<usize> {
+        let mut rows = (0..self.prs.len()).filter(|&at| self.on_github(at).is_some_and(|g| g.named(&s.repo, s.owner.as_deref(), s.pr)));
         rows.next().filter(|&at| rows.next().is_none() && self.story(at).is_none())
     }
 
@@ -1380,7 +1382,7 @@ impl App {
         if std::mem::take(&mut self.github.trying) && now.pulls.is_empty() {
             self.news = Some(now.refused.as_ref().map_or("Still nothing for you on GitHub".into(), |r| format!("Tried again. GitHub left some out: {r}")));
         }
-        let read = (self.sel, self.listed());
+        let mut read = (self.sel, self.listed());
         self.github.examples &= now.pulls.is_empty();
         self.show_samples(self.github.examples);
         for at in PRS.len()..self.prs.len() {
@@ -1394,10 +1396,24 @@ impl App {
             let of = |s: &App, closed: bool| (0..s.prs.len()).find(|&at| s.prs[at].github.is_some_and(|g| g.same(p)) && s.github.closed.contains(&at) == closed);
             let told = |s: &App| {
                 // One that leaves the owner out could be about two of these.
-                let row = (PRS.len()..s.prs.len()).find(|&at| s.on_github(at).is_none() && s.story(at).is_some_and(|t| p.named(&t.repo, t.pr)))?;
+                let about = |t: &Story, p: &Pull| p.named(&t.repo, t.owner.as_deref(), t.pr);
+                let row = (PRS.len()..s.prs.len()).find(|&at| s.on_github(at).is_none() && s.story(at).is_some_and(|t| about(t, p)))?;
                 let t = s.story(row)?;
-                (pulls.iter().filter(|o| o.named(&t.repo, t.pr)).count() == 1).then_some(row)
+                (pulls.iter().filter(|o| about(t, o)).count() == 1).then_some(row)
             };
+            // A list kept by an earlier version doesn't say which fork this comes from, so the evidence sent
+            // from there was apart until now.
+            let bare = of(self, false).filter(|&at| p.from.is_some() && self.on_github(at).is_some_and(|g| g.from.is_none()) && self.story(at).is_none() && self.outbox.of(at).is_none());
+            if let Some((at, row)) = bare.zip(told(self)) {
+                self.github.details.remove(&at);
+                self.place(at, None);
+                self.place(row, Some(p));
+                if self.sel == at {
+                    self.open(row);
+                    read.0 = row;
+                }
+                continue;
+            }
             if let Some(at) = of(self, false).or_else(|| told(self)).or_else(|| of(self, true)) {
                 // What was asked may be done without anything else being new.
                 let done = self.status[at] == Status::Agent && self.answered(self.story(at), Some(p)).is_none();
