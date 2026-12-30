@@ -338,9 +338,19 @@ pub fn sent_as_short(root: &Path, whole: &str, pr: u32) -> bool {
     owner(root, short(whole), pr, Some(whole)).is_some_and(|o| o.eq_ignore_ascii_case(whole))
 }
 
-/// Whether the inbox has something about `pr` of the repository `whole`, under either name.
+/// Whether there is a story under the short name of `whole` that nobody knows whose it is.
+pub fn nobodys(root: &Path, whole: &str, pr: u32) -> bool {
+    Story::load(root, short(whole), pr).is_some_and(|s| s.owner.is_none()) && owner(root, short(whole), pr, None).is_none()
+}
+
+/// Whether the inbox has something about `pr` of the repository `whole`, by that name.
+pub fn has_whole(root: &Path, whole: &str, pr: u32) -> bool {
+    names(root, pr).iter().any(|r| r.eq_ignore_ascii_case(whole))
+}
+
+/// The same, under either name.
 pub fn has(root: &Path, whole: &str, pr: u32) -> bool {
-    sent_as_short(root, whole, pr) || names(root, pr).iter().any(|r| r.eq_ignore_ascii_case(whole))
+    sent_as_short(root, whole, pr) || has_whole(root, whole, pr)
 }
 
 /// How to call `repo` in a command that runs in a folder of `here`, where a short name may be another one.

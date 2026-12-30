@@ -1561,6 +1561,39 @@ fn evidence_from_inside_a_fork_never_joins_the_original() {
 }
 
 #[test]
+fn a_list_with_only_the_one_of_the_fork_does_not_say_it_is_that_one() {
+    let (mine, original) = ("me/app", "acme/app");
+    for repo in [Some("app"), None] {
+        // The one just opened in the original, from this fork, is not in the list yet.
+        let fake = Fake::new(&format!("stale-{}", repo.is_some()));
+        let at = checkout(&fake, mine, Some(original));
+        let i = list_4(&fake, &[(mine, mine)]);
+        assert!(send_in(&fake, &at, repo).is_err_and(|e| e.contains("--repo acme/app or --repo me/app")), "{repo:?}");
+        assert!(joined(&fake, &i).is_empty());
+        send_in(&fake, &at, Some(original)).unwrap();
+        assert!(joined(&fake, &i).is_empty());
+        assert_eq!(joined(&fake, &list_4(&fake, &[(mine, mine), (original, mine)])), [original]);
+
+        // The same once the fork has evidence of its own, under either name: nothing is written over it.
+        for (n, (first, listed)) in [(Some("app"), true), (Some(mine), true), (Some(mine), false)].into_iter().enumerate() {
+            let what = format!("{repo:?} {first:?} {listed}");
+            let fake = Fake::new(&format!("stale-own-{n}-{}", repo.is_some()));
+            let at = checkout(&fake, mine, Some(original));
+            send_in(&fake, &at, first).unwrap();
+            if listed {
+                list_4(&fake, &[(mine, mine)]);
+            }
+            let args = repo.map(|r| format!("--repo={r}")).into_iter().chain(["--pr=4".into(), "--metric=Load,900,1,ms".into()]).collect::<Vec<_>>();
+            let done = crate::cli::add_here(&args, &fake.0, &at, &mut io::sink());
+            assert!(done.is_err_and(|e| e.contains("--repo acme/app or --repo me/app")), "{what}");
+            // Told that it is that one, it goes on.
+            let args = ["--repo=me/app", "--pr=4", "--metric=Load,900,1,ms"].map(String::from);
+            assert!(crate::cli::add_here(&args, &fake.0, &at, &mut io::sink()).unwrap().contains("revision 2"), "{what}");
+        }
+    }
+}
+
+#[test]
 fn evidence_from_a_fork_still_joins_the_original_it_made_a_pull_request_in() {
     let (mine, original) = ("me/app", "acme/app");
     for repo in [Some("app"), None] {

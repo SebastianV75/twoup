@@ -382,6 +382,46 @@ fn a_fork_is_the_repository_its_pull_requests_go_to() {
 }
 
 #[test]
+fn an_answer_saved_without_an_owner_is_still_read_in_a_fork() {
+    let both = [("acme/app", "acme/app"), ("me/app", "me/app")];
+    for evidence in [false, true] {
+        let d = Desk::new("fork-nobodys", &[("fork", FORK)]);
+        list(&d.0, 5, &both);
+        d.story("app-5", "app", "Whose?");
+        if evidence {
+            d.story("acme_app-5", "acme/app", "");
+            d.story("me_app-5", "me/app", "");
+        }
+        // By a whole name it isn't given as that one's, and what it says to run works.
+        for whole in ["acme/app", "me/app"] {
+            let (code, said, note) = d.reply("fork", whole);
+            assert!(code == 2 && said == "waiting", "{whole}: {said}{note}");
+            assert!(note.contains("note: app #5 has an unread request"), "{whole}: {note}");
+            d.untouched("app-5");
+        }
+        let note = d.reply("fork", "me/app").2;
+        let (code, said, e) = d.follow("fork", &note);
+        assert_eq!((code, said.as_str()), (0, "changes\nWhose?"), "{e}");
+        assert!(e.contains("nobody knows whether app #5 is of acme/app or of me/app"), "{e}");
+        let (_, said, _) = d.run("fork", &["reply", "--repo", "app", "--pr", "5", "--json"]);
+        assert!(said.contains(r#""repo":"app""#), "{said}");
+    }
+}
+
+#[test]
+fn what_add_says_to_run_in_a_fork_works_with_evidence_of_both() {
+    // A story an earlier version sent as the original's, beside one of the fork.
+    let d = Desk::new("fork-both", &[("fork", FORK)]);
+    d.story("app-5", "app", "");
+    d.owned("app-5", "acme/app");
+    d.story("me_app-5", "me/app", "");
+    list(&d.0, 5, &[("acme/app", "me/app")]);
+    let (code, said, e) = d.add("fork", "app");
+    assert!(code == 0 && said.contains("Added app #5, revision 2."), "{said}{e}");
+    assert_eq!(d.follow("fork", &said).1, "waiting");
+}
+
+#[test]
 fn a_repository_that_is_not_on_github_proves_nothing() {
     for url in ["/srv/git/app", "https://gitlab.com/acme/app.git", "https://github.acme.com/acme/app"] {
         let d = Desk::new("elsewhere", &[("co", &[("origin", url)])]);

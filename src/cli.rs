@@ -333,7 +333,7 @@ fn settle(args: &[String], root: &Path, (folder, fork): (Option<String>, Option<
         };
     };
     let named_alike = here::same(mine.rsplit('/').next().unwrap_or(mine), original);
-    let side = if adding { sent_to(root, mine, original, pr).filter(|&side| named_alike || side == original) } else { asked_about(root, mine, original, pr) };
+    let side = if adding { sent_to(root, mine, original, pr).filter(|&side| named_alike || side == original) } else { asked_about(root, mine, original, pr, repo.is_some()) };
     let Some(side) = side else {
         return Err(format!("#{pr} could be of {original} or of {mine}, the fork this folder is of. Say which with --repo {original} or --repo {mine}"));
     };
@@ -353,17 +353,24 @@ fn sent_to<'a>(root: &Path, mine: &'a str, original: &'a str, pr: u32) -> Option
     let of = |repo: &str| all.iter().find(|p| p.repo.eq_ignore_ascii_case(repo));
     match (of(mine), of(original)) {
         (None, Some(p)) => p.from.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(mine)).then_some(original),
-        (Some(_), Some(_)) => None,
-        (Some(_), None) => Some(mine),
-        // It goes on with what this fork sent. What the original has may be about another pull request.
-        (None, None) => (inbox::sent_as_short(root, mine, pr) || !inbox::has(root, original, pr)).then_some(mine),
+        // One just opened in the original from this fork may not be in the list yet.
+        (Some(_), _) => None,
+        // What the inbox has of either by its whole name may be about the other pull request. What this fork
+        // sent by the short one isn't of either until GitHub says so, and goes on.
+        (None, None) if inbox::has_whole(root, mine, pr) || inbox::has_whole(root, original, pr) => None,
+        (None, None) => (inbox::sent_as_short(root, mine, pr) || !inbox::sent_as_short(root, original, pr)).then_some(mine),
     }
 }
 
-/// Whose pull request `reply` is about in a fork: the one the inbox has. Nothing if it has both.
-fn asked_about<'a>(root: &Path, mine: &'a str, original: &'a str, pr: u32) -> Option<&'a str> {
+/// Whose pull request `reply` is about in a fork: the one the inbox has. Nothing if it has both, unless
+/// `short` says that the short name was given and there is evidence by that name.
+fn asked_about<'a>(root: &Path, mine: &'a str, original: &'a str, pr: u32, short: bool) -> Option<&'a str> {
     if inbox::sent_as_short(root, mine, pr) {
         return Some(mine);
+    }
+    // One of nobody known goes by its short name in any folder.
+    if short && (inbox::sent_as_short(root, original, pr) || inbox::nobodys(root, original, pr)) {
+        return Some(original);
     }
     match (inbox::has(root, mine, pr), inbox::has(root, original, pr)) {
         (true, true) => None,
@@ -395,7 +402,16 @@ pub fn add_here(args: &[String], root: &Path, at: &Path, err: &mut impl Write) -
 
 /// `reply` in the folder `at`.
 pub fn reply_here(args: &[String], root: &Path, at: &Path, out: &mut impl Write, err: &mut impl Write) -> Result<i32, String> {
-    let (args, folder) = settle(args, root, here::whose(at), false)?;
+    let whose = here::whose(at);
+    let (args, folder) = settle(args, root, whose.clone(), false)?;
+    if let (Some(original), Some(mine)) = whose
+        && let Ok((Some(repo), Some(pr))) = pairs(&args, REPLIES).and_then(|p| given(&p))
+        && !repo.contains('/')
+        && here::same(&repo, &original)
+        && inbox::nobodys(root, &original, pr)
+    {
+        let _ = writeln!(err, "twoup: note: nobody knows whether {repo} #{pr} is of {original} or of {mine}: it was saved without its owner");
+    }
     hand_over_from(&args, root, folder.as_deref(), out, err)
 }
 
