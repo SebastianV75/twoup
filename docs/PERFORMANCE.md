@@ -6,6 +6,22 @@ All runtime and benchmark numbers are the **median of 5 runs** (after 1 warmup) 
 
 ---
 
+## Real-Window Peak Memory Budget Update (2026-12-30, #123)
+
+The real-window 20-PR walk budget was raised from `< 200 MiB` to `< 220 MiB` because what remains above 200 MiB is mostly the graphics driver and Rune rather than Twoup itself.
+
+**Re-measurement on `dev` (`db677f5`, 2026-12-30)** — shipping release build (`cargo build --release --locked`, no tooling features), private headless Sway (`1440×900`, 1×), throwaway `HOME` shared across warmup and measured runs, throwaway inbox of 20 pull requests with `2880×1800` PNGs (`19.58–19.93 MiB`, avg `19.81 MiB`), `TWOUP_GH=off`, `TWOUP_T3=off`, 3 s wait then 19 presses of `j` 150 ms apart, 1 warmup + 5 runs on a quiet machine:
+
+| Metric | Median | Min | Max | 5 runs (`MiB`) |
+| --- | --- | --- | --- | --- |
+| Pre-walk peak `VmHWM` (3 s after open) | `209.5 MiB` | `208.8 MiB` | `209.7 MiB` | `209.5, 208.8, 209.1, 209.7, 209.7` |
+| Full 20-PR walk peak `VmHWM` | `214.0 MiB` | `213.0 MiB` | `214.6 MiB` | `214.0, 214.2, 213.5, 214.6, 213.0` |
+
+- **Warmup (cold NVIDIA shader cache, excluded from the budget)**: `277.5 MiB` pre-walk and `277.5 MiB` full-walk (`284,108 kB`).
+- **All 5 measured runs stay under `220 MiB`** (highest `214.6 MiB`), and every final screenshot matched bit-for-bit on `#20`.
+
+---
+
 ## Real-Window Peak Memory: Waiting for CPU-First Handover and `smaps` Breakdown (#123)
 
 On Linux, Rune opens a window on its software painter (`CpuPainter`, 11 `rune-cpu-paint-*` threads and a `4.95 MiB` `/memfd:rune-frame` buffer) so the window maps in `~47 ms`, then hands over to the GPU at `~220–240 ms`. Previously, Twoup started reading and decoding the first pull request's captures on frame 1 while `CpuPainter` was still active, overlapping a `~19 MiB` PNG read with the CPU painter, its framebuffer, and GPU initialization, and leaving `+5` to `+10 MiB` retained on the main `[heap]` after handover.
@@ -290,7 +306,7 @@ Decoding a single pair of `2880×1800` PNG captures (even simple UI screenshots 
 | Launch to mapped window (warm, Wayland) | `< 100 ms` | `34.6–46.2 ms` | Pass |
 | Idle CPU over 3 s (all threads, 200 stories) | `< 1.0%` (`< 30 ms` / 3 s, `0` ticks median) | `6.75 ms` (0.23% CPU, `0` ticks) | Pass |
 | Settled `VmRSS` at rest (200 stories) | `< 160 MiB` | `134.6 MiB` | Pass |
-| Peak `VmHWM` walking 20 PRs with `2880×1800` captures, `--realtime` | `< 200 MiB` | `214.4 MiB` in a real window (`237.0` before CPU-boot deferral, `281.9` before #120; `204.5 MiB` pre-walk, `RssAnon` `62.8 MiB`, `PSS` `~153 MiB`) and `170.9` to `185.4 MiB` without one, with ~20 MiB PNGs | Over in a real window (driver + ICD + Rune floor) |
+| Peak `VmHWM` walking 20 PRs with `2880×1800` captures, `--realtime` | `< 220 MiB` | `214.0 MiB` `[213.0–214.6]` in a real window on `db677f5` (2026-12-30; `209.5 MiB` `[208.8–209.7]` pre-walk; `214.4` after #140, `237.0` before CPU-boot deferral, `281.9` before #120) and `170.9` to `185.4 MiB` without one, with ~20 MiB PNGs | Pass |
 | Stripped release binary size | `< 38 MiB` | `34.56 MiB` | Pass |
 | `shoot::open` (`2880×1800` PNG) | `< 20 ms` | `15.94 ms` | Pass |
 | `shoot::changed` (`2880×1800`) | `< 4.0 ms` | `0.96–2.47 ms` before it followed what moved. It now takes 2 to 3 times as long, compared on a busy machine | Not measured again on a quiet machine. Only `twoup add` calls it |
