@@ -146,7 +146,7 @@ def main():
 
     assert twoup("--version") == f"twoup {old}"
     for pr in ["1", "2"]:
-        twoup("add", "--repo", "shop", "--pr", pr, "--title", f"Change {pr}", "--ask", "Make it faster", "--agent", "Test", "--metric", "Page load,840,310,ms")
+        twoup("add", "--repo", "acme/shop", "--pr", pr, "--title", f"Change {pr}", "--ask", "Make it faster", "--agent", "Test", "--metric", "Page load,840,310,ms")
 
     _, file = package(WORK / "new", new)
     data = file.read_bytes()
@@ -162,17 +162,17 @@ def main():
     try:
         w = Window(place)
         # One is approved, and the other one has a request that isn't finished.
-        w.tap("pr-shop-1")
+        w.tap("pr-acme/shop-1")
         # A decision right after something came in doesn't count: nobody can have read it.
         time.sleep(1.5)
         w.press("a")
-        w.tap("pr-shop-2")
+        w.tap("pr-acme/shop-2")
         w.press("r")
         w.wait(key="composer")
         w.tap("note")
         w.ask("input", type="type", text="Half a thought")
         w.wait(text="Half a thought")
-        assert twoup("reply", "--repo", "shop", "--pr", "1").startswith("approved")
+        assert twoup("reply", "--repo", "acme/shop", "--pr", "1").startswith("approved")
 
         # The first try fails, and changes nothing.
         w.tap("updates")
@@ -211,12 +211,12 @@ def main():
                     pass
         w = Window(place)
         w.wait(text=f"Twoup was updated to {new}")
-        w.wait(key="pr-shop-2")
-        w.tap("pr-shop-2")
+        w.wait(key="pr-acme/shop-2")
+        w.tap("pr-acme/shop-2")
         w.press("r")
         w.wait(text="Half a thought")
         assert len(kept) == 3 and all(f.read_bytes() == b for f, b in kept.items()), "the inbox changed"
-        assert twoup("reply", "--repo", "shop", "--pr", "1").startswith("approved")
+        assert twoup("reply", "--repo", "acme/shop", "--pr", "1").startswith("approved")
         w.tap("cancel")
         w.tap("updates")
         w.wait(text="You have the latest version")

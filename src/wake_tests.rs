@@ -474,22 +474,26 @@ fn a_name_without_its_owner_reaches_nobody_elses_thread() {
     git(&there, &["init"]);
     git(&there, &["remote", "add", "origin", "git@github.com:Ana/shop.git"]);
     learn(b.root(), "shop", &there).unwrap();
-    let d = Decision { revision: 1, verdict: Verdict::Changes, requests: Vec::new(), head: None, repo: None, merged: false, only: Vec::new() };
     let shop = About { repo: "shop".into(), owner: None, pr: 5 };
-    let known = |head: Option<&str>| whole(b.root(), &shop, &Decision { head: head.map(String::from), ..d.clone() });
-    assert_eq!(known(None).as_deref(), Some("ana/shop"));
-    // Someone else's of the same name and number is the one in the list of GitHub.
+    let known = || whole(b.root(), &shop);
+    assert_eq!(known().as_deref(), Some("ana/shop"));
+    // The list of GitHub has someone else's of the same name and number, so it could be either.
     let pull = github::Pull { repo: "Bob/shop".into(), number: 5, head_sha: "abc".into(), ..b.0.inbox().pulls[0].clone() };
     fs::create_dir_all(b.root().join("github")).unwrap();
     keep(&b.root().join("github"), "inbox.json", &github::Inbox { read: now(), pulls: vec![pull], ..Default::default() }).unwrap();
-    assert_eq!((known(None), known(Some("abc")).as_deref()), (None, Some("Bob/shop")));
+    assert_eq!(known(), None);
+    // Being the only one listed doesn't make it the one.
+    let projects = fs::read(b.root().join(PROJECTS)).unwrap();
+    fs::remove_file(b.root().join(PROJECTS)).unwrap();
+    assert_eq!(known(), None);
+    fs::write(b.root().join(PROJECTS), projects).unwrap();
     fs::remove_dir_all(b.root().join("github")).unwrap();
     for (url, name) in [("https://github.com/Bob/shop", Some("Bob/shop")), ("ssh://git@github.com/Bob/shop.git/", Some("Bob/shop")), ("https://github.com/Bob/other", None)] {
         git(&there, &["remote", "set-url", "origin", url]);
         assert_eq!(owned("shop", &there).as_deref(), name, "{url}");
     }
     learn(b.root(), "bob/shop", &there).unwrap();
-    assert_eq!(known(None), None);
+    assert_eq!(known(), None);
 }
 
 /// The evidence of a `shop` #5 sent from a checkout of `owner`, and the list with only `listed` #5, whose
@@ -624,7 +628,7 @@ fn a_request_about_a_pull_request_from_a_fork_follows_the_original() {
         let (b, dir) = sent_from(&format!("fork-{}", owner.replace('/', "-")), owner, "Bob/shop", "Ana/shop");
         let d = ask_shop(&dir, Some("abc"));
         let of = about(&dir, &d).unwrap();
-        assert_eq!(whole(b.root(), &of, &d).as_deref(), Some("Bob/shop"), "{owner}");
+        assert_eq!(whole(b.root(), &of).as_deref(), Some("Bob/shop"), "{owner}");
         assert_eq!(commit(b.root(), &dir, &d).as_deref(), Some("abc"), "{owner}");
         later(WAIT);
         b.round();
