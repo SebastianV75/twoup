@@ -253,21 +253,21 @@ impl Pull {
     }
 
     /// Whether an agent's story is about this one. Agents may leave the owner out, and then `owner` is the
-    /// whole name of the repository the story was sent from, if that is known. It has to be the repository
-    /// of this one or the fork it comes from: any other is only called the same.
+    /// whole name of the repository the story was sent from. It has to be the repository of this one or the
+    /// fork it comes from: any other is only called the same, and so may be one that nobody knows whose it is.
     pub fn named(&self, repo: &str, owner: Option<&str>, number: u32) -> bool {
-        let is = |whole: &str| owner.is_none_or(|o| o.eq_ignore_ascii_case(whole));
+        let is = |whole: &str| owner.is_some_and(|o| o.eq_ignore_ascii_case(whole));
         self.number == number && (repo.eq_ignore_ascii_case(&self.repo) || self.called(repo) && (is(&self.repo) || self.from.as_deref().is_some_and(is)))
     }
 
     /// Whether it can't be told if a story is about this one, by a list that doesn't say which fork each
     /// comes from: only the name and the number are the same.
     pub fn unsure(&self, repo: &str, owner: Option<&str>, number: u32) -> bool {
-        self.number == number && self.called(repo) && !self.named(repo, owner, number)
+        owner.is_some() && self.number == number && self.called(repo) && !self.named(repo, owner, number)
     }
 
     /// Whether `repo` is its repository without the owner.
-    fn called(&self, repo: &str) -> bool {
+    pub fn called(&self, repo: &str) -> bool {
         self.repo.rsplit('/').next().is_some_and(|short| repo.eq_ignore_ascii_case(short))
     }
 
@@ -1544,6 +1544,12 @@ pub fn known(root: &Path, repo: &str, owner: Option<&str>, number: u32) -> Resul
         (None, _) if i.more == 0 && i.refused.is_none() => Ok(None),
         (None, _) => Err(()),
     }
+}
+
+/// The pull requests the list has with that number.
+pub fn numbered(root: &Path, number: u32) -> Vec<Pull> {
+    let pulls = read::<Inbox>(&root.join("github/inbox.json")).map(|i| i.pulls).unwrap_or_default();
+    pulls.into_iter().filter(|p| p.number == number).collect()
 }
 
 /// The pull request that may be the one of a story, until a list says which fork each comes from.

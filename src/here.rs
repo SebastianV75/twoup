@@ -95,12 +95,18 @@ pub fn same(a: &str, b: &str) -> bool {
 
 /// The repository that pull requests from `at` go to, by its remotes. In a fork that is the original.
 pub fn repo(at: &Path) -> Option<String> {
-    name(&address_in(at)?)
+    name(&target(&remotes(at)?)?)
 }
 
-/// The same, as proof of whose a short name is: nothing unless it is on GitHub.
-pub fn owner(at: &Path) -> Option<String> {
-    name(&address_in(at).filter(|url| on_github(url))?)
+/// The same, as proof of whose a short name is: nothing unless it is on GitHub. And the fork `at` is a
+/// checkout of, when that is another one there: then a pull request can be in either, and nothing here says
+/// which one a number is of.
+pub fn whose(at: &Path) -> (Option<String>, Option<String>) {
+    let said = remotes(at).unwrap_or_default();
+    let of = |url: Option<String>| url.filter(|url| on_github(url)).and_then(|url| name(&url));
+    let original = of(target(&said));
+    let mine = of(remote(&said, "origin")).filter(|mine| original.as_ref().is_some_and(|o| !o.eq_ignore_ascii_case(mine)));
+    (original, mine)
 }
 
 /// Whether an address is on GitHub, also by an alias for it in the SSH settings, such as `github-work`.
@@ -114,8 +120,8 @@ fn on_github(url: &str) -> bool {
     ["github.com", "www.github.com", "ssh.github.com"].contains(&host.as_str()) || ssh && alias
 }
 
-/// The address of that repository.
-fn address_in(at: &Path) -> Option<String> {
+/// What git says of the remotes: a line for each address and for what GitHub CLI noted.
+fn remotes(at: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(at)
@@ -124,19 +130,24 @@ fn address_in(at: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let said = String::from_utf8(out.stdout).ok()?;
-    let of = |key: String| {
-        said.lines()
-            .find_map(|l| l.strip_prefix(&key)?.strip_prefix(' '))
-            .map(str::to_owned)
-    };
+    String::from_utf8(out.stdout).ok()
+}
+
+/// The address of a remote.
+fn remote(said: &str, which: &str) -> Option<String> {
+    let key = format!("remote.{which}.url ");
+    said.lines().find_map(|l| l.strip_prefix(&key)).map(str::to_owned)
+}
+
+/// The address of the repository that pull requests go to.
+fn target(said: &str) -> Option<String> {
     let fine = |url: &String| name(url).is_some();
     // What was chosen in GitHub CLI, if it ever asked.
     let chosen = said
         .lines()
         .find_map(|l| l.split_once(".gh-resolved "))
         .and_then(|(remote, what)| match what {
-            "base" => of(format!("{remote}.url")),
+            "base" => self::remote(said, remote.strip_prefix("remote.")?),
             other if other.matches('/').count() >= 2 => Some(format!("https://{other}")),
             other => Some(format!("https://github.com/{other}")),
         })
@@ -144,7 +155,7 @@ fn address_in(at: &Path) -> Option<String> {
     chosen.or_else(|| {
         ["upstream", "origin"]
             .iter()
-            .find_map(|r| of(format!("remote.{r}.url")).filter(fine))
+            .find_map(|r| remote(said, r).filter(fine))
     })
 }
 
@@ -308,14 +319,17 @@ mod tests {
         }
         let d = Dir::new("owner");
         d.git(&["init", "-q"]);
-        assert_eq!(owner(&d.0), None);
+        assert_eq!(whose(&d.0).0, None);
         d.git(&["remote", "add", "origin", "https://github.com/me/shop"]);
-        assert_eq!(owner(&d.0).as_deref(), Some("me/shop"));
+        assert_eq!(whose(&d.0).0.as_deref(), Some("me/shop"));
         // A fork of what is somewhere else isn't told from its copy on GitHub.
         d.git(&["remote", "add", "upstream", "https://gitlab.com/acme/shop"]);
-        assert_eq!((repo(&d.0).as_deref(), owner(&d.0)), (Some("acme/shop"), None));
+        assert_eq!((repo(&d.0).as_deref(), whose(&d.0).0), (Some("acme/shop"), None));
         d.git(&["remote", "set-url", "upstream", "git@github-work:acme/shop.git"]);
-        assert_eq!(owner(&d.0).as_deref(), Some("acme/shop"));
+        assert_eq!(whose(&d.0), (Some("acme/shop".into()), Some("me/shop".into())));
+        // Chosen in GitHub CLI, its pull requests are in the fork.
+        d.git(&["config", "remote.origin.gh-resolved", "base"]);
+        assert_eq!(whose(&d.0), (Some("me/shop".into()), None));
     }
 
     #[test]

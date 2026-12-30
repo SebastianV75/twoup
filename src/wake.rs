@@ -252,7 +252,7 @@ pub fn commit(root: &Path, dir: &Path, d: &Decision) -> Option<String> {
     let of = about(dir, d)?;
     // If that one turns out to be another, its commit is none of this one, and says nothing.
     let maybe = github::unsure(root, &of.repo, of.owner.as_deref(), of.pr);
-    let pull = maybe.or_else(|| github::known(root, &whole(root, &of, d)?, None, of.pr).ok().flatten())?;
+    let pull = maybe.or_else(|| github::known(root, &whole(root, &of)?, None, of.pr).ok().flatten())?;
     pull.mine.then_some(pull.head_sha)
 }
 
@@ -551,32 +551,36 @@ fn about(dir: &Path, d: &Decision) -> Option<About> {
 }
 
 /// The name with its owner of a repository an agent left it out of, if only one can be meant.
-fn whole(root: &Path, About { repo, owner, pr }: &About, d: &Decision) -> Option<String> {
+fn whole(root: &Path, About { repo, owner, pr }: &About) -> Option<String> {
     if repo.contains('/') {
         return Some(repo.clone());
     }
-    let listed = read::<github::Inbox>(&root.join("github/inbox.json")).map(|i| i.pulls).unwrap_or_default();
-    let mut names: Vec<String> = listed.into_iter().filter(|p| p.named(repo, owner.as_deref(), *pr)).map(|p| p.repo).collect();
-    match owner {
-        // It was sent from there, so a project here that is only called the same isn't it.
-        Some(o) if names.is_empty() => names.push(o.clone()),
-        // One answered with its commit in view is the one in the list. Any other may be of a project here
-        // that is only called the same.
-        None if d.head.is_none() || names.is_empty() => {
-            let all: Projects = read(&root.join(PROJECTS)).unwrap_or_default();
-            names.extend(all.into_keys().filter(|name| name.contains('/') && same_repo(name, repo)));
+    let listed = github::numbered(root, *pr).into_iter();
+    let names: Vec<String> = match owner {
+        Some(o) => {
+            let about: Vec<_> = listed.filter(|p| p.named(repo, Some(o), *pr)).map(|p| p.repo).collect();
+            // It was sent from there, so a project here that is only called the same isn't it.
+            if about.is_empty() { vec![o.clone()] } else { about }
         }
-        _ => {}
-    }
+        None => {
+            // Only a project here says whose it may be, unless the list has another one called the same.
+            let all: Projects = read(&root.join(PROJECTS)).unwrap_or_default();
+            let mut names: Vec<_> = all.into_keys().filter(|name| name.contains('/') && same_repo(name, repo)).collect();
+            if !names.is_empty() {
+                names.extend(listed.filter(|p| p.called(repo)).map(|p| p.repo));
+            }
+            names
+        }
+    };
     let one = names.first()?.clone();
     names.iter().all(|n| n.eq_ignore_ascii_case(&one)).then_some(one)
 }
 
 /// The thread to tell and the repository with its owner, or what came of looking for it.
-fn reach(t3: &T3, root: &Path, of: &About, d: &Decision) -> Result<(String, String), State> {
+fn reach(t3: &T3, root: &Path, of: &About) -> Result<(String, String), State> {
     // Another repository may be called the same, and this would go to whoever works there.
     let About { repo, pr, .. } = of;
-    let whole = whole(root, of, d).ok_or_else(|| State::Failed(format!("Twoup can't tell whose repository {repo} is. The agent can send it as owner/{repo}")))?;
+    let whole = whole(root, of).ok_or_else(|| State::Failed(format!("Twoup can't tell whose repository {repo} is. The agent can send it as owner/{repo}")))?;
     let to = t3.maker(&whole, *pr, &folders(root, &whole)).map_err(State::Failed)?;
     Ok((to, whole))
 }
@@ -649,7 +653,7 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
             };
             // It takes a while, so it still waits: until it is sent it can be read or taken back.
             let t3 = find();
-            let to = match t3.as_ref().ok_or(State::Nowhere).and_then(|t3| Ok((t3, reach(t3, root, &pr, &n.answer)?))) {
+            let to = match t3.as_ref().ok_or(State::Nowhere).and_then(|t3| Ok((t3, reach(t3, root, &pr)?))) {
                 Ok(to) => to,
                 Err(end) => {
                     let _ = edit(&dir, |v| set(v, &n.answer, &State::Waiting, end));
