@@ -681,7 +681,7 @@ pub fn look(root: &Path, repo: &str, pr: u32, at: Option<&str>) -> Result<Option
     let story = Story::load(root, repo, pr);
     // A person can also ask for a fix on a pull request nobody sent evidence for.
     let Some(d) = story.as_ref().map_or_else(|| inbox::asked(root, repo, pr), |s| s.decision(root)) else {
-        if story.is_none() && !matches!(github::head(root, repo, pr), Ok(Some(_))) {
+        if story.is_none() && !matches!(github::head(root, repo, None, pr), Ok(Some(_))) {
             return Err(format!("{repo} #{pr} is not in the inbox{}", inbox::near(root, repo, pr, at)));
         }
         return Ok(None);
@@ -689,7 +689,7 @@ pub fn look(root: &Path, repo: &str, pr: u32, at: Option<&str>) -> Result<Option
     // By its whole name: another repository could be called the same.
     let whole = story.as_ref().map(|s| s.repo.as_str()).or(d.repo.as_deref()).unwrap_or(repo);
     let dir = inbox::folder(root, whole, pr);
-    let listed = github::known(root, whole, pr);
+    let listed = github::known(root, whole, story.as_ref().and_then(|s| s.owner.as_deref()), pr);
     let got = match &listed {
         // Only its approval goes with new commits. A request that no agent read here is still given, and
         // `add` still waits for it.

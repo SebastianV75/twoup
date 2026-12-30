@@ -6,7 +6,7 @@
 //! `wake.json` next to the answer, so each answer goes out once at most, whatever is closed or fails.
 
 use crate::answer::{self, Got};
-use crate::inbox::{Decision, Story, Verdict, keep, now, read};
+use crate::inbox::{self, Decision, Story, Verdict, keep, now, read};
 use crate::{cli, github};
 use rune::Waker;
 use serde::{Deserialize, Serialize};
@@ -249,8 +249,10 @@ fn first_got(n: &mut Note, at: Option<String>) {
 /// The commit the list has the pull request at. Nothing if it can't tell, and on somebody else's, where
 /// the author got the request on GitHub.
 pub fn commit(root: &Path, dir: &Path, d: &Decision) -> Option<String> {
-    let (repo, pr) = about(dir, d)?;
-    let pull = github::known(root, &whole(root, &repo, pr, d)?, pr).ok().flatten()?;
+    let of = about(dir, d)?;
+    // If that one turns out to be another, its commit is none of this one, and says nothing.
+    let maybe = github::unsure(root, &of.repo, of.owner.as_deref(), of.pr);
+    let pull = maybe.or_else(|| github::known(root, &whole(root, &of, d)?, None, of.pr).ok().flatten())?;
     pull.mine.then_some(pull.head_sha)
 }
 
@@ -530,43 +532,57 @@ fn message(repo: &str, pr: u32, add: &str, d: &Decision) -> String {
     )
 }
 
-/// Which pull request a folder of the inbox is about, as `twoup reply` names it.
-fn about(dir: &Path, d: &Decision) -> Option<(String, u32)> {
+/// A pull request, as `twoup reply` names it.
+struct About {
+    repo: String,
+    /// See [`github::Pull::named`].
+    owner: Option<String>,
+    pr: u32,
+}
+
+/// Which pull request a folder of the inbox is about.
+fn about(dir: &Path, d: &Decision) -> Option<About> {
     // An answer about another repository may be next to a story: see `inbox::folder`.
     let of = |s: &Story| d.repo.as_ref().is_none_or(|r| same_repo(r, &s.repo));
     if let Some(s) = read::<Story>(&dir.join("story.json")).filter(of) {
-        return Some((s.repo, s.pr));
+        return Some(About { repo: s.repo, owner: s.owner, pr: s.pr });
     }
-    Some((d.repo.clone()?, dir.file_name()?.to_str()?.rsplit_once('-')?.1.parse().ok()?))
+    Some(About { repo: d.repo.clone()?, owner: None, pr: dir.file_name()?.to_str()?.rsplit_once('-')?.1.parse().ok()? })
 }
 
 /// The name with its owner of a repository an agent left it out of, if only one can be meant.
-fn whole(root: &Path, repo: &str, pr: u32, d: &Decision) -> Option<String> {
+fn whole(root: &Path, About { repo, owner, pr }: &About, d: &Decision) -> Option<String> {
     if repo.contains('/') {
-        return Some(repo.into());
+        return Some(repo.clone());
     }
     let listed = read::<github::Inbox>(&root.join("github/inbox.json")).map(|i| i.pulls).unwrap_or_default();
-    let mut names: Vec<String> = listed.into_iter().filter(|p| p.named(repo, pr)).map(|p| p.repo).collect();
-    // One answered with its commit in view is the one in the list. Any other may be of a project here
-    // that is only called the same.
-    if d.head.is_none() || names.is_empty() {
-        let all: Projects = read(&root.join(PROJECTS)).unwrap_or_default();
-        names.extend(all.into_keys().filter(|name| name.contains('/') && same_repo(name, repo)));
+    let mut names: Vec<String> = listed.into_iter().filter(|p| p.named(repo, owner.as_deref(), *pr)).map(|p| p.repo).collect();
+    match owner {
+        // It was sent from there, so a project here that is only called the same isn't it.
+        Some(o) if names.is_empty() => names.push(o.clone()),
+        // One answered with its commit in view is the one in the list. Any other may be of a project here
+        // that is only called the same.
+        None if d.head.is_none() || names.is_empty() => {
+            let all: Projects = read(&root.join(PROJECTS)).unwrap_or_default();
+            names.extend(all.into_keys().filter(|name| name.contains('/') && same_repo(name, repo)));
+        }
+        _ => {}
     }
     let one = names.first()?.clone();
     names.iter().all(|n| n.eq_ignore_ascii_case(&one)).then_some(one)
 }
 
 /// The thread to tell and the repository with its owner, or what came of looking for it.
-fn reach(t3: &T3, root: &Path, (repo, pr): &(String, u32), d: &Decision) -> Result<(String, String), State> {
+fn reach(t3: &T3, root: &Path, of: &About, d: &Decision) -> Result<(String, String), State> {
     // Another repository may be called the same, and this would go to whoever works there.
-    let whole = whole(root, repo, *pr, d).ok_or_else(|| State::Failed(format!("Twoup can't tell whose repository {repo} is. The agent can send it as owner/{repo}")))?;
+    let About { repo, pr, .. } = of;
+    let whole = whole(root, of, d).ok_or_else(|| State::Failed(format!("Twoup can't tell whose repository {repo} is. The agent can send it as owner/{repo}")))?;
     let to = t3.maker(&whole, *pr, &folders(root, &whole)).map_err(State::Failed)?;
     Ok((to, whole))
 }
 
 /// Tells the agent. The answer is about `repo` as the agent wrote it, and `whole` with its owner.
-fn tell(t3: &T3, (to, whole): &(String, String), (repo, pr): &(String, u32), d: &Decision) -> State {
+fn tell(t3: &T3, (to, whole): &(String, String), About { repo, pr, .. }: &About, d: &Decision) -> State {
     match t3.run(&["thread", "send", to, "-"], Some(&message(whole, *pr, repo, d))) {
         Ran::Done(_) => State::Sent,
         Ran::Never(why) => State::Failed(why),
@@ -592,6 +608,12 @@ fn fresh(root: &Path, n: &Note, began: u64) -> Result<bool, String> {
     if now() > began.max(n.due) + PATIENCE { Err("Twoup could not read GitHub to see if it is still open".into()) } else { Ok(false) }
 }
 
+/// Whether GitHub said that the pull request of evidence sent from a known repository is open, when only
+/// one that is called the same is in the list.
+fn found_open(dir: &Path, of: &About) -> bool {
+    of.owner.is_some() && inbox::there(dir).is_some_and(|t| t.state == github::State::Open)
+}
+
 /// Goes through every pull request once. Only who has the lock of [`watch`] may do this.
 fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
     for dir in folders_in(root) {
@@ -612,12 +634,16 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
                 }
             }
             let about = about(&dir, &n.answer);
+            // The next list says whose thread this is for. Without GitHub there won't be one.
+            if !github::off() && about.as_ref().is_some_and(|of| github::unsure(root, &of.repo, of.owner.as_deref(), of.pr).is_some()) {
+                continue;
+            }
             // The list may be incomplete, and it could have been merged since.
-            if (n.since > 0 || now() > n.due + STALE) && n.answer.head.is_some() && about.as_ref().is_some_and(|(repo, pr)| github::head(root, repo, *pr).is_err()) {
+            if (n.since > 0 || now() > n.due + STALE) && n.answer.head.is_some() && about.as_ref().is_some_and(|of| github::head(root, &of.repo, of.owner.as_deref(), of.pr).is_err() && !found_open(&dir, of)) {
                 let _ = edit(&dir, |v| set(v, &n.answer, &State::Waiting, State::Failed("Twoup could not find it on GitHub to see if it is still open".into())));
                 continue;
             }
-            let Some(pr) = about.filter(|(repo, pr)| counts(root, repo, *pr, &n.answer)) else {
+            let Some(pr) = about.filter(|of| counts(root, of, &n.answer)) else {
                 drop_stale(root, &dir, &n.answer);
                 continue;
             };
@@ -632,7 +658,7 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
             };
             // Taken back, held, read, replaced or done since it was looked at.
             let mine = edit(&dir, |v| {
-                v.iter().any(|o| o.answer == n.answer && o.due <= now()) && counts(root, &pr.0, pr.1, &n.answer) && set(v, &n.answer, &State::Waiting, State::Sending)
+                v.iter().any(|o| o.answer == n.answer && o.due <= now()) && counts(root, &pr, &n.answer) && set(v, &n.answer, &State::Waiting, State::Sending)
             });
             // Without having written it down it could go out again.
             let Ok(true) = mine else { continue };
@@ -652,7 +678,7 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
 /// Drops a waiting note that no longer counts, checking again under the lock in case its answer just landed.
 fn drop_stale(root: &Path, dir: &Path, d: &Decision) {
     let _ = edit(dir, |v| {
-        if !about(dir, d).is_some_and(|(repo, pr)| counts(root, &repo, pr, d)) {
+        if !about(dir, d).is_some_and(|of| counts(root, &of, d)) {
             // Without its note, one that was given by hand would look like nobody had it.
             v.retain(|o| o.answer != *d || o.state != State::Waiting || o.copied);
             set(v, d, &State::Waiting, State::Nowhere);
@@ -661,8 +687,8 @@ fn drop_stale(root: &Path, dir: &Path, d: &Decision) {
 }
 
 /// It still is the answer `reply` gives, and the person still waits for the agent.
-fn counts(root: &Path, repo: &str, pr: u32, d: &Decision) -> bool {
-    cli::look(root, repo, pr, None).is_ok_and(|now| now.is_some_and(|(is, known)| is == *d && known.gives(d) && known.counts(d)))
+fn counts(root: &Path, of: &About, d: &Decision) -> bool {
+    cli::look(root, &of.repo, of.pr, None).is_ok_and(|now| now.is_some_and(|(is, known)| is == *d && known.gives(d) && known.counts(d)))
 }
 
 /// What came of an answer.

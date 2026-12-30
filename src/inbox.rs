@@ -165,12 +165,11 @@ fn newer_story(dir: &Path, d: &Decision) -> bool {
     let Some(short) = repo.rsplit('/').next().filter(|s| !s.is_empty()) else { return false };
     let (Some(root), Some(pr)) = (dir.parent(), pr_number(dir)) else { return false };
     // An older one was read and is shown apart, so looking again would change nothing.
-    if Story::load(root, short, pr).is_none_or(|s| s.revision <= d.revision || now().saturating_sub(s.added) > READ) {
-        return false;
-    }
-    // The window only attaches a short-name story when only one open pull request on GitHub has that name.
-    let ambiguous = read::<crate::github::Inbox>(&root.join("github/inbox.json")).is_some_and(|i| i.pulls.iter().filter(|p| p.named(short, pr)).count() > 1);
-    !ambiguous
+    let Some(s) = Story::load(root, short, pr).filter(|s| s.revision > d.revision && now().saturating_sub(s.added) <= READ) else { return false };
+    // The window only attaches a short-name story to the only open pull request on GitHub it can be about.
+    let Some(i) = read::<crate::github::Inbox>(&root.join("github/inbox.json")) else { return true };
+    let about = |p: &&Pull| p.named(short, s.owner.as_deref(), pr);
+    i.pulls.iter().filter(about).count() < 2 && i.pulls.iter().filter(|p| p.named(repo, None, pr)).all(|p| about(&p))
 }
 
 fn pr_number(dir: &Path) -> Option<u32> {

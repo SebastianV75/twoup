@@ -707,11 +707,13 @@ impl App {
 
     /// Takes in what the shared folder holds now. Returns whether anything changed.
     pub fn receive(&mut self, now: Vec<Story>) -> bool {
+        // After its folder is deleted, the short name may come back from another repository.
+        let same = |a: &Story, b: &Story| (a.pr, &a.repo, &a.owner) == (b.pr, &b.repo, &b.owner);
         let mut changed = false;
         for i in 0..self.stories.len() {
             let old = &self.stories[i];
             let at = self.places[i];
-            if old.revision > 0 && !now.iter().any(|n| (n.pr, &n.repo) == (old.pr, &old.repo)) {
+            if old.revision > 0 && !now.iter().any(|n| same(n, old)) {
                 // Its folder is gone. Revision 0 lets it come back later.
                 self.stories[i].revision = 0;
                 match self.on_github(at) {
@@ -728,12 +730,12 @@ impl App {
             }
         }
         for n in now {
-            let known = self.stories.iter().position(|o| (o.pr, &o.repo) == (n.pr, &n.repo));
+            let known = self.stories.iter().position(|o| same(o, &n));
             if known.is_some_and(|i| self.stories[i] == n) {
                 continue;
             }
             changed = true;
-            let row = known.map(|i| self.places[i]).or_else(|| self.row_named(&n.repo, n.pr));
+            let row = known.map(|i| self.places[i]).or_else(|| self.row_named(&n));
             let on_github = row.and_then(|at| self.on_github(at));
             let pr = n.to_pr(&self.root);
             let pr = if let Some(g) = on_github { g.dress(pr) } else { pr };
@@ -773,11 +775,20 @@ impl App {
                 }
                 self.end(at);
             } else {
+                let bare = self.unsure_row(&n);
                 self.arrived.insert(self.prs.len());
                 self.stories.push(n);
                 self.places.push(self.prs.len());
                 self.add(pr, status, asked);
-                self.end(self.prs.len() - 1);
+                let at = self.prs.len() - 1;
+                self.end(at);
+                if let Some(bare) = bare {
+                    self.github.details.remove(&bare);
+                    self.place(bare, None);
+                    if self.sel == bare {
+                        self.open(at);
+                    }
+                }
             }
         }
         if self.github.examples && self.stories.iter().any(|s| s.revision > 0) {
@@ -1040,9 +1051,17 @@ impl App {
     }
 
     /// The row on GitHub an agent's story belongs to. Nothing if two could be meant.
-    fn row_named(&self, repo: &str, number: u32) -> Option<usize> {
-        let mut rows = (0..self.prs.len()).filter(|&at| self.on_github(at).is_some_and(|g| g.named(repo, number)));
+    fn row_named(&self, s: &Story) -> Option<usize> {
+        let mut rows = (0..self.prs.len()).filter(|&at| self.on_github(at).is_some_and(|g| g.named(&s.repo, s.owner.as_deref(), s.pr)));
         rows.next().filter(|&at| rows.next().is_none() && self.story(at).is_none())
+    }
+
+    /// The row on GitHub that a story may be about, while the list doesn't say which fork each comes from.
+    /// Not one the person is already answering.
+    fn unsure_row(&self, s: &Story) -> Option<usize> {
+        self.github.inbox.as_ref().filter(|i| !i.forks)?;
+        let busy = |at: usize| self.drafts.contains_key(&at) || self.composing && self.sel == at || self.outbox.of(at).is_some() || self.status[at] == Status::Agent;
+        (0..self.prs.len()).find(|&at| self.on_github(at).is_some_and(|g| g.unsure(&s.repo, s.owner.as_deref(), s.pr)) && self.story(at).is_none() && !busy(at))
     }
 
     /// Draws a row again from what is known now: its story, and `g` if it is open on GitHub.
@@ -1394,10 +1413,15 @@ impl App {
             let of = |s: &App, closed: bool| (0..s.prs.len()).find(|&at| s.prs[at].github.is_some_and(|g| g.same(p)) && s.github.closed.contains(&at) == closed);
             let told = |s: &App| {
                 // One that leaves the owner out could be about two of these.
-                let row = (PRS.len()..s.prs.len()).find(|&at| s.on_github(at).is_none() && s.story(at).is_some_and(|t| p.named(&t.repo, t.pr)))?;
+                let about = |t: &Story, p: &Pull| p.named(&t.repo, t.owner.as_deref(), t.pr);
+                let row = (PRS.len()..s.prs.len()).find(|&at| s.on_github(at).is_none() && s.story(at).is_some_and(|t| about(t, p)))?;
                 let t = s.story(row)?;
-                (pulls.iter().filter(|o| o.named(&t.repo, t.pr)).count() == 1).then_some(row)
+                (pulls.iter().filter(|o| about(t, o)).count() == 1).then_some(row)
             };
+            // Its evidence may be apart until the next list. Two rows for the same one would take two answers.
+            if !now.forks && of(self, false).is_none() && told(self).is_none() && self.stories.iter().any(|t| t.revision > 0 && p.unsure(&t.repo, t.owner.as_deref(), t.pr)) {
+                continue;
+            }
             if let Some(at) = of(self, false).or_else(|| told(self)).or_else(|| of(self, true)) {
                 // What was asked may be done without anything else being new.
                 let done = self.status[at] == Status::Agent && self.answered(self.story(at), Some(p)).is_none();
@@ -1565,7 +1589,9 @@ impl App {
         }
         let _lock = inbox::lock(&self.root, "drafts.lock").ok()?;
         let mut all = self.drafts_there();
-        let (ticked, note) = all.remove(&key)?;
+        // It may have been written before the list said whose the evidence is.
+        let apart = || self.story(self.sel).map(|s| format!("{}-{}", s.repo, s.pr));
+        let (ticked, note) = all.remove(&key).or_else(|| all.remove(&apart()?))?;
         // If it can't be changed, it only offers the same words again another day.
         let _ = if all.is_empty() { std::fs::remove_file(at) } else { inbox::keep(&self.root, "drafts.json", &all) };
         // By name: there may be others since. A new one starts ticked, as always.
