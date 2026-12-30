@@ -165,8 +165,8 @@ fn it_says_why_it_cannot_start() {
 #[test]
 fn agents_need_no_service() {
     let h = Home::new("agent");
-    let out = h.twoup(&["add", "--repo", "shop", "--pr", "7", "--title", "T", "--metric", "Load,2,1,s"]).output().unwrap();
+    let out = h.twoup(&["add", "--repo", "acme/shop", "--pr", "7", "--title", "T", "--metric", "Load,2,1,s"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(h.twoup(&["reply", "--repo", "shop", "--pr", "7"]).output().unwrap().status.code(), Some(2));
+    assert_eq!(h.twoup(&["reply", "--repo", "acme/shop", "--pr", "7"]).output().unwrap().status.code(), Some(2));
     assert!(!h.0.join("service").exists());
 }
