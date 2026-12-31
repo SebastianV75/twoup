@@ -1864,6 +1864,37 @@ fn evidence_that_stays_apart_asks_github_again_only_when_something_changed() {
 }
 
 #[test]
+fn evidence_that_stays_apart_is_asked_about_again_after_github_could_not_answer() {
+    let over = json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": { "state": "MERGED", "closedAt": "2099-01-01T00:00:00Z" }, "parent": null } } });
+    let wrong = "Something went wrong while executing your query.";
+    let cases = [
+        ("limited", json!({ "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }] }), 2),
+        ("broken", json!({ "data": { "o0": null }, "errors": [{ "message": wrong, "path": ["o0"] }] }), 2),
+        ("part", json!({ "data": { "o0": { "nameWithOwner": "old/twoup", "pullRequest": null, "parent": null } }, "errors": [{ "message": wrong, "path": ["o0", "pullRequest"] }] }), 2),
+        ("nothing", json!({ "data": null, "errors": [{ "message": wrong }] }), 2),
+        // That it isn't there is an answer.
+        ("not-found", json!({ "data": { "o0": null }, "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository.", "path": ["o0"] }] }), 1),
+    ];
+    for (name, said, asks) in cases {
+        let fake = Fake::new(&format!("apart-error-{name}"));
+        send_from(&fake, Some("old/twoup"), "Load,900,300,ms");
+        let mut left: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+        left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        fake.set("inbox.json", &left.to_string());
+        fake.set("states.json", &said.to_string());
+        read_times(&fake, 8, |n| {
+            if n == 1 {
+                fake.set("states.json", &over.to_string());
+            }
+        });
+        assert_eq!(fake.calls().iter().filter(|c| c.contains("query states")).count(), asks, "{name}");
+        let there = inbox::there(&inbox::folder(&fake.0, "twoup", 4)).map(|t| t.state);
+        let word = crate::cli::reply(&["--repo", "twoup", "--pr", "4"].map(String::from), &fake.0).unwrap().1;
+        assert_eq!((there, word.as_str()), if asks == 2 { (Some(State::Merged), "merged") } else { (None, "waiting") }, "{name}");
+    }
+}
+
+#[test]
 fn a_pull_request_keeps_the_fork_it_came_from_after_that_is_deleted() {
     let fake = Fake::new("fork-gone");
     send_from(&fake, Some("me/twoup"), "Load,900,300,ms");

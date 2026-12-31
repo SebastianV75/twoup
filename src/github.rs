@@ -608,8 +608,8 @@ impl Gh {
     }
 
     /// Where each of these is and what it is now, and until when to leave GitHub alone. Nothing for one it
-    /// doesn't tell about.
-    fn states(&self, of: &[Sought]) -> Result<(Vec<Option<(String, State)>>, Option<u64>), Trouble> {
+    /// doesn't tell about, and with each whether GitHub did answer about it, or an error got in the way.
+    fn states(&self, of: &[Sought]) -> Result<(Vec<(Option<(String, State)>, bool)>, Option<u64>), Trouble> {
         let mut query = "query states {".to_owned();
         for (i, Sought { repo, number, sent }) in of.iter().enumerate() {
             // The names go into the query, so nothing else may.
@@ -621,9 +621,21 @@ impl Gh {
         }
         let a = self.api(&["graphql", "--raw-field", &format!("query={query} }}")])?;
         let v: Value = serde_json::from_str(&a.body).map_err(|_| Trouble::Other("the answer could not be read".into()))?;
-        let is = |(i, s): (usize, &Sought)| match s.sent {
-            None => Some((s.repo.clone(), state(&v["data"][format!("p{i}")]["pullRequest"])?)),
-            Some(sent) => sent_from(&v["data"][format!("o{i}")], sent),
+        // It can also say no with 200, next to what it did answer.
+        let errors = v["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if let Some(e) = errors.iter().find(|e| matches!(e["type"].as_str(), Some("RATE_LIMITED" | "RATE_LIMIT"))) {
+            return Err(left_out(e, "GitHub did not answer"));
+        }
+        let is = |(i, s): (usize, &Sought)| {
+            let alias = format!("{}{i}", if s.sent.is_some() { 'o' } else { 'p' });
+            let said = &v["data"][&alias];
+            // That something isn't there is an answer. An error that names no item is about all of them.
+            let sure = v["data"].is_object() && errors.iter().all(|e| e["type"] == "NOT_FOUND" || e["path"][0].as_str().is_some_and(|at| at != alias));
+            let is = match s.sent {
+                None => state(&said["pullRequest"]).map(|state| (s.repo.clone(), state)),
+                Some(sent) => sent_from(said, sent),
+            };
+            (is, sure)
         };
         Ok((of.iter().enumerate().map(is).collect(), a.until))
     }
@@ -1776,12 +1788,12 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>, silent: &mut Si
             Err(Trouble::Limited(u)) => return Some(u),
             Err(_) => return None,
         };
-        for (((dir, name, was), s), said) in places.iter().zip(&of).zip(states) {
+        for (((dir, name, was), s), (said, sure)) in places.iter().zip(&of).zip(states) {
             // The first time, where it is is news too. Under another name it couldn't be found again.
             let news = said.filter(|(repo, state)| if s.sent.is_some() { crate::wake::same_repo(repo, name) } else { *state != was.unwrap_or(State::Open) });
             if let Some((repo, state)) = news {
                 let _ = inbox::keep_there(dir, &There { repo, state, since: now() });
-            } else if let Some(at) = s.sent {
+            } else if let Some(at) = s.sent.filter(|_| sure) {
                 silent.insert((s.repo.clone(), s.number, at));
             }
         }
