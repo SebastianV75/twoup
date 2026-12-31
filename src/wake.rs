@@ -641,6 +641,12 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
             if n.state != State::Waiting || n.due > now() {
                 continue;
             }
+            let about = about(&dir, &n.answer);
+            // The next list says whose thread this is for. Without GitHub there won't be one. Until then
+            // there is nothing to give up on: without network it may take hours.
+            if !github::off() && about.as_ref().is_some_and(|of| github::unsure(root, &of.repo, of.owner.as_deref(), of.pr).is_some()) {
+                continue;
+            }
             match fresh(root, &n, began) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -648,11 +654,6 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
                     let _ = edit(&dir, |v| set(v, &n.answer, &State::Waiting, State::Failed(why)));
                     continue;
                 }
-            }
-            let about = about(&dir, &n.answer);
-            // The next list says whose thread this is for. Without GitHub there won't be one.
-            if !github::off() && about.as_ref().is_some_and(|of| github::unsure(root, &of.repo, of.owner.as_deref(), of.pr).is_some()) {
-                continue;
             }
             // The list may be incomplete, and it could have been merged since.
             if (n.since > 0 || now() > n.due + STALE) && n.answer.head.is_some() && about.as_ref().is_some_and(|of| github::head(root, &of.repo, of.owner.as_deref(), of.pr).is_err() && !found_open(&dir, of)) {
