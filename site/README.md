@@ -46,7 +46,7 @@ Two optional variables, read when building, not when the container starts:
 
 ## When a release is out
 
-In `src/config.ts`, set the version in `release`, now `{ version: "0.2.0" }`. The main button leads to the downloads in the install section, which are the files that `scripts/package.sh` builds. Check both links before deploying. With `release` set to `null`, the page offers to build from source instead.
+In `src/config.ts`, set the version in `release`, now `{ version: "0.3.0" }`. The main button leads to the downloads in the install section, which are the files that `scripts/package.sh` builds. Check both links before deploying. With `release` set to `null`, the page offers to build from source instead.
 
 ## Where things are
 

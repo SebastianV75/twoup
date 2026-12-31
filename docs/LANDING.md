@@ -34,7 +34,7 @@ A visitor should be able to say after five seconds: "it is a desktop app that sh
 ### 1. Hero
 
 - Under the left heading: "In this sample the diff looks fine and the checks pass. Drag the line to see the page."
-- Under the right heading: "A desktop app for reviewing the pull requests your coding agents open." Then the main button, "Download v0.2.0", next to "View on GitHub", and "Linux and macOS."
+- Under the right heading: "A desktop app for reviewing the pull requests your coding agents open." Then the main button, "Download v0.3.0", next to "View on GitHub", and "Linux and macOS."
 - The diff is `export.ts` and `Toolbar.tsx` from the sample. It is always on a dark panel, in both themes. The capture is always light.
 - What the visitor finds: 4 invoices on the screen, 1,284 rows in the file, and a PDF button nobody asked for.
 - The stage starts inside the first screen at 1440 × 900 and at 390 × 844.
