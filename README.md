@@ -57,8 +57,8 @@ Twoup is young. This is what to expect before you install it.
 Unpack the `.tar.gz` and run the installer. It adds the `twoup` command and a launcher entry, for your user only. If your terminal does not find `twoup` afterwards, sign out and back in.
 
 ```sh
-tar -xzf twoup-0.2.0-linux-x86_64.tar.gz
-cd twoup-0.2.0-linux-x86_64
+tar -xzf twoup-0.3.0-linux-x86_64.tar.gz
+cd twoup-0.3.0-linux-x86_64
 ./install.sh
 ```
 

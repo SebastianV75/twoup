@@ -2,6 +2,26 @@
 
 What changed in each version of Twoup. The section of a version is also its release notes.
 
+## 0.3.0
+
+Keep evidence and requests apart when two repositories share a name, and stop a request from taking an earlier push as its answer.
+
+**Evidence and requests**
+
+- Evidence sent for a pull request now belongs only to that repository, or to the fork it comes from. Another repository with the same name and number no longer receives it.
+- When a checkout has a fork and its original, or nobody knows whose repository it is, `twoup add` asks which one instead of guessing.
+- Evidence that cannot be matched to a pull request stays in its own row, and Twoup stops asking GitHub about it on every read.
+- A request made before updating keeps waiting offline for the list that says whose pull request it is, instead of giving up after 20 minutes.
+
+**Requests and approvals**
+
+- A push after `twoup add` showed a request, but before `twoup reply`, is no longer taken as the agent's answer.
+- A request read while it was being sent keeps the commit it was shown at, so an earlier push does not answer it.
+
+**Memory**
+
+- Reading captures waits for the graphics handover, so a long walk over pull requests peaks about 23 MiB lower.
+
 ## 0.2.0
 
 See only the code that is new since you last looked, and which pull requests touch sensitive areas. Requests and approvals are also harder to lose.
