@@ -26,6 +26,9 @@ scripts/verify.sh clean --dry-run   # what clean would remove, and what other ta
 scripts/verify.sh clean             # remove this task's evidence, once you no longer need it
 ```
 
+For keys in the real window, `.claude/skills/verify-twoup/window.sh --help`; see
+[`features/desktop-app.md`](features/desktop-app.md#keys-in-the-real-window).
+
 `cli` is a smoke test. The Rust tests drive the window without a display. While you work, run the ones
 for what you changed. On a pull request, a green `CI result` on the last commit counts as all of them;
 without one, run them all:

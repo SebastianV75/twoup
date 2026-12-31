@@ -24,9 +24,38 @@ code that is new since the last look. The `github-*` scenes show nothing of GitH
 `TWOUP_GH=off`: they exit 0 with a picture of the samples, which is not evidence. Cover those states
 with `cargo test`. 960x600 is the smallest window. A visual change gets before and after pictures, in dark and light.
 
-Scenes don't show typing, clicking, motion or focus. For those, run `$E/bin/twoup` in a desktop
-session with the same three variables, in the background, work it with `cua-driver` or by hand, and
-close it. A shell with no `DISPLAY` or `WAYLAND_DISPLAY` can't: say that it was not checked.
+Scenes don't show typing or focus. For those, `window.sh` below runs the real window on a screen
+nobody sees.
+
+## Keys in the real window
+
+On Linux with `sway`, `wtype` and `grim`, `window.sh` opens the binary that `verify.sh cli` built on a
+headless screen, sends it keys and takes pictures. It works without a desktop and doesn't touch the one
+there is. `TWOUP_DIR` is `$E/inbox`, and `TWOUP_GH` and `TWOUP_T3` are off, unless you set them.
+
+For example, asking for changes on a pull request, with the stand-in `gh` of the next section:
+
+```bash
+E=~/.cache/agent-scratch/twoup-verify-${VERIFY_TASK:-$(basename "$PWD")}
+W=.claude/skills/verify-twoup/window.sh
+export TWOUP_GH=$(./.claude/skills/verify-twoup/github-scene.sh "$E/gh-scene") TWOUP_DIR=$E/gh-inbox
+$W open                                  # also: --size 960x600 --theme light
+$W key r                                 # opens the request
+$W type "Make the button lighter"
+$W key ctrl+Return                       # sends it, 10 seconds later
+$W shot queued                           # $E/queued.png
+sleep 15 && cat "$E/gh-scene/sent"       # what reached the stand-in
+$W close
+```
+
+Keys have their XKB names (`Tab`, `Return`, `Escape`, `Down`, `question`), with `ctrl+`, `shift+` or
+`alt+` in front. Links the window opens are written to `$E/window/opened`, and its output to
+`$E/window/app.log`.
+
+There is no pointer: clicks, hover, drag and scrolling are not covered, and neither are desktop
+notifications, which this window can't reach. For those, run `$E/bin/twoup` in a desktop session with
+the same three variables, in the background, work it with `cua-driver` or by hand, and close it. If you
+can't, say that it was not checked. So on macOS, for keys too.
 
 ## GitHub list with the stand-in gh
 
