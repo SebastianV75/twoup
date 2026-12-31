@@ -777,3 +777,86 @@ fn a_short_name_outside_its_checkout_asks_for_the_owner() {
     let added = home.twoup(&["add", "--repo", "app", "--pr", "5", "--title", "T", "--metric", "Load,2,1,ms"]);
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
 }
+
+const ORIGINAL: &[(&str, &str)] = &[("origin", "https://github.com/acme/app.git"), ("mine", "https://github.com/me/app.git")];
+
+impl Desk {
+    /// Sends evidence for #5 with a GitHub CLI that has it open in each of `open`, by the name `repo` if one
+    /// is given. `down` is a GitHub that doesn't answer for the others.
+    fn add_seeing(&self, from: &str, repo: Option<&str>, open: &[&str], down: bool) -> (i32, String, String) {
+        let gh = self.0.0.join("gh");
+        let why = if down { "error connecting to api.github.com" } else { "GraphQL: Could not resolve to a PullRequest with the number of 5. (repository.pullRequest)" };
+        let cases: String = open
+            .iter()
+            .map(|r| format!("*--repo={r}) echo '{{\"number\":5,\"title\":\"T\",\"url\":\"https://github.com/{r}/pull/5\",\"state\":\"OPEN\"}}' ;;\n"))
+            .collect();
+        fs::write(&gh, format!("#!/bin/sh\ncase \"$*\" in\n{cases}*) echo '{why}' >&2; exit 1 ;;\nesac\n")).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut args = vec!["add", "--pr", "5", "--title", "New", "--metric", "Load,2,1,ms"];
+        args.extend(repo.map(|r| ["--repo", r]).iter().flatten());
+        let o = self.command(from, &args).env("TWOUP_GH", &gh).output().unwrap();
+        let text = |v| String::from_utf8(v).unwrap().trim_end().to_owned();
+        (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
+    }
+}
+
+/// It asked which of the two, and saved nothing.
+fn asked_which(d: &Desk, (code, said, e): (i32, String, String)) {
+    assert!(code == 1 && e.contains("--repo acme/app") && e.contains("--repo me/app"), "{code}: {said}{e}");
+    assert_eq!(stories(&d.0), 0, "{e}");
+}
+
+#[test]
+fn a_fork_with_its_own_number_that_is_not_listed_yet_asks_which() {
+    let d = Desk::new("fork-unlisted", &[("co", FORK)]);
+    list(&d.0, 5, &[("acme/app", "me/app")]);
+    for repo in [Some("app"), None] {
+        asked_which(&d, d.add_seeing("co", repo, &["acme/app", "me/app"], false));
+        // Nor when it can't be told whether the fork has one.
+        asked_which(&d, d.add_seeing("co", repo, &[], true));
+    }
+    let (code, said, e) = d.add_seeing("co", Some("me/app"), &["acme/app", "me/app"], false);
+    assert!(code == 0 && said.contains("Added me/app #5"), "{said}{e}");
+    // Without one of its own, the short name is the original's.
+    let d = Desk::new("fork-has-none", &[("co", FORK)]);
+    list(&d.0, 5, &[("acme/app", "me/app")]);
+    let (code, said, e) = d.add_seeing("co", Some("app"), &["acme/app"], false);
+    assert!(code == 0 && said.contains("Added app #5"), "{said}{e}");
+}
+
+#[test]
+fn a_fork_with_nothing_listed_asks_which_of_two_github_has() {
+    let d = Desk::new("fork-none-listed", &[("co", FORK)]);
+    list(&d.0, 5, &[]);
+    for repo in [Some("app"), None] {
+        asked_which(&d, d.add_seeing("co", repo, &["acme/app", "me/app"], false));
+        asked_which(&d, d.add_seeing("co", repo, &[], true));
+    }
+    for (n, open) in [&["acme/app"], &["me/app"]].into_iter().enumerate() {
+        let d = Desk::new(&format!("fork-one-open-{n}"), &[("co", FORK)]);
+        list(&d.0, 5, &[]);
+        let (code, said, e) = d.add_seeing("co", Some("app"), open, false);
+        assert!(code == 0 && said.contains("Added app #5"), "{open:?}: {said}{e}");
+    }
+}
+
+#[test]
+fn a_fork_in_another_remote_than_origin_is_not_taken_for_the_original() {
+    let d = Desk::new("mine", &[("co", ORIGINAL)]);
+    for pulls in [&[("acme/app", "acme/app"), ("me/app", "me/app")][..], &[("me/app", "me/app")]] {
+        list(&d.0, 5, pulls);
+        asked_which(&d, d.add("co", "app"));
+    }
+    // Also before the list has the fork's.
+    list(&d.0, 5, &[("acme/app", "acme/app")]);
+    asked_which(&d, d.add_seeing("co", Some("app"), &["acme/app", "me/app"], false));
+    asked_which(&d, d.add_seeing("co", None, &["me/app"], false));
+    asked_which(&d, d.add_seeing("co", Some("app"), &[], true));
+    let (code, said, e) = d.add("co", "me/app");
+    assert!(code == 0 && said.contains("Added me/app #5"), "{said}{e}");
+    // A remote of someone who has no #5 changes nothing.
+    let d = Desk::new("mine-has-none", &[("co", ORIGINAL)]);
+    list(&d.0, 5, &[("acme/app", "acme/app")]);
+    let (code, said, e) = d.add_seeing("co", Some("app"), &["acme/app"], false);
+    assert!(code == 0 && said.contains("Added app #5"), "{said}{e}");
+}
