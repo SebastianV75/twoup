@@ -674,6 +674,8 @@ fn free(root: &Path, given: &str, pr: u32, at: Option<&str>, old: Option<&Story>
     // of it before there was any evidence stops this one.
     let mine = |d: &Decision| place.new.is_none() || d.revision == 0;
     if let Some((repo, d)) = unread(root, &place.repo, pr).filter(|(_, d)| mine(d)).or_else(|| unread(root, place.other.as_deref()?, pr)) {
+        let dir = inbox::folder(root, &repo, pr);
+        wake::shown(&dir, &d, wake::commit(root, &dir, &d));
         let requests = d.requests.iter().map(|r| format!("\n  {}", r.replace('\n', "\n  "))).collect::<String>();
         let call = inbox::callable(root, &repo, pr, at);
         return Err(format!("{repo} #{pr} has a request you haven't read, so nothing was sent:{requests}\nRead it with: twoup reply --repo {call} --pr {pr}\nThen make the changes and run add again"));
