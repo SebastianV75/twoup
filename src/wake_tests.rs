@@ -1249,6 +1249,97 @@ fn a_push_seen_once_the_request_is_out_answers_it() {
     assert_eq!(groups(&f, &mut s, &pushed, at), DECIDE);
 }
 
+/// `add` refuses with the text of the request, so what the agent pushes from then on answers it.
+#[test]
+fn a_push_after_add_showed_the_request_answers_it() {
+    for evidence in [false, true] {
+        for sent in [false, true] {
+            let case = format!("evidence {evidence}, sent {sent}");
+            let f = Fake::new(&format!("refused-{evidence}-{sent}"));
+            t3_for_4(&f);
+            let (mut s, mut i, at, dir) = asked_on_4(&f, evidence);
+            assert!(add_4(&f).unwrap_err().contains("Change the title"), "{case}");
+            push_to_4(&f, &mut s, &mut i, "abc1");
+            // Neither being refused again, sending it nor reading it moves when the agent got it.
+            assert!(add_4(&f).is_err(), "{case}");
+            if sent {
+                send_4(&f);
+                let d: Decision = read(&dir.join("decision.json")).unwrap();
+                assert_eq!(state(&dir, &d), Some(State::Sent), "{case}");
+            } else {
+                assert_eq!(reply_4(&f), ASKED, "{case}");
+            }
+            assert_eq!(groups(&f, &mut s, &i, at), DECIDE, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_push_from_before_add_showed_the_request_does_not_answer_it() {
+    for evidence in [false, true] {
+        let f = Fake::new(&format!("refused-late-{evidence}"));
+        let (mut s, mut i, at, _) = asked_on_4(&f, evidence);
+        push_to_4(&f, &mut s, &mut i, "abc1");
+        assert!(add_4(&f).is_err());
+        assert_eq!(reply_4(&f), ASKED, "evidence {evidence}");
+        assert_eq!(groups(&f, &mut s, &i, at), WAITS, "evidence {evidence}");
+        push_to_4(&f, &mut s, &mut i, "abc2");
+        assert_eq!(groups(&f, &mut s, &i, at), DECIDE, "evidence {evidence}");
+    }
+}
+
+/// Sends the request about PR 4 and does `meanwhile` before T3 Code answers `end`.
+fn while_sending_4(f: &Fake, dir: &Path, end: &str, meanwhile: impl FnOnce()) {
+    f.set("mode", "gate");
+    let d: Decision = read(&dir.join("decision.json")).unwrap();
+    later(WAIT);
+    // The clock of the tests is of this thread, and the send goes in another.
+    let ahead = LATER.get();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            LATER.set(ahead);
+            round(&f.0, &|| Some(T3::at(f.0.join("t3"))), now());
+        });
+        let end_by = Instant::now() + LIMIT;
+        while state(dir, &d) != Some(State::Sending) {
+            assert!(Instant::now() < end_by, "it was never sent");
+            thread::sleep(LOOK);
+        }
+        meanwhile();
+        f.set("go", end);
+    });
+}
+
+#[test]
+fn a_request_read_while_it_is_being_sent_is_not_answered_by_an_older_push() {
+    for end in ["sent", "lost", "refuse"] {
+        for evidence in [false, true] {
+            let case = format!("{end}, evidence {evidence}");
+            let f = Fake::new(&format!("during-{end}-{evidence}"));
+            t3_for_4(&f);
+            let (mut s, mut i, at, dir) = asked_on_4(&f, evidence);
+            push_to_4(&f, &mut s, &mut i, "abc1");
+            while_sending_4(&f, &dir, end, || assert_eq!(reply_4(&f), ASKED, "{case}"));
+            assert_eq!(groups(&f, &mut s, &i, at), WAITS, "{case}");
+            push_to_4(&f, &mut s, &mut i, "abc2");
+            assert_eq!(groups(&f, &mut s, &i, at), DECIDE, "{case}");
+        }
+    }
+}
+
+/// It surely didn't get there, so the commit it was at then says nothing about the agent.
+#[test]
+fn a_send_that_failed_keeps_no_commit() {
+    let f = Fake::new("failed-send");
+    t3_for_4(&f);
+    let (mut s, mut i, at, dir) = asked_on_4(&f, true);
+    push_to_4(&f, &mut s, &mut i, "abc1");
+    while_sending_4(&f, &dir, "refuse", || {});
+    copied(&dir, &read(&dir.join("decision.json")).unwrap());
+    assert_eq!(reply_4(&f), ASKED);
+    assert_eq!(groups(&f, &mut s, &i, at), DECIDE);
+}
+
 /// The agent may have pushed for it already, so reading it later says nothing about when it got it.
 #[test]
 fn reading_a_request_that_a_push_already_answered_does_not_bring_it_back() {
