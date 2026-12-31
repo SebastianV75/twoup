@@ -1901,6 +1901,36 @@ fn evidence_under_an_old_name_asks_github_once_while_the_list_has_it_under_the_n
 }
 
 #[test]
+fn evidence_sent_with_a_whole_name_github_cannot_find_is_asked_about_once() {
+    let none = |said: Value, kind: &str| json!({ "data": { "p0": said }, "errors": [{ "type": kind, "message": "Could not resolve", "path": ["p0", "pullRequest"] }] }).to_string();
+    let no_pull = json!({ "nameWithOwner": "bob/twoup", "pullRequest": null });
+    let cases = [
+        // A fork named by hand when the pull request is in the original, a repository that isn't there, and an error.
+        ("fork", "bob/twoup", none(no_pull.clone(), "NOT_FOUND"), 1),
+        ("gone", "gone/twoup", none(Value::Null, "NOT_FOUND"), 1),
+        ("broken", "bob/twoup", none(no_pull, "INTERNAL"), 6),
+    ];
+    for (name, repo, said, asks) in cases {
+        let fake = Fake::new(&format!("apart-whole-{name}"));
+        fake.set("states.json", &said);
+        let args = ["--repo", repo, "--pr", "4", "--title", "From the agent", "--agent", "Ada", "--metric", "Load,900,300,ms"];
+        crate::cli::add_from(&args.map(String::from), &fake.0, Some(repo), &mut io::sink()).unwrap();
+        let asked = || fake.calls().iter().filter(|c| c.contains("query states")).count();
+        read_times(&fake, 6, |_| {});
+        assert_eq!(asked(), asks, "{name}");
+        // It asks again once the list changes.
+        let mut other: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+        other["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        read_times(&fake, 2, |n| {
+            if n == 1 {
+                fake.set("inbox.json", &other.to_string());
+            }
+        });
+        assert!(asked() > asks, "{name}");
+    }
+}
+
+#[test]
 fn evidence_that_stays_apart_is_asked_about_again_after_github_could_not_answer() {
     let over = json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": { "state": "MERGED", "closedAt": "2099-01-01T00:00:00Z" }, "parent": null } } });
     let wrong = "Something went wrong while executing your query.";

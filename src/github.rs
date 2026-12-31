@@ -1744,8 +1744,9 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
 /// What [`follow`] heard from GitHub that spares asking again while the list stays the same.
 #[derive(Default)]
 struct Heard {
-    /// Evidence it had nothing certain to say about, by the repository it was sent from and when.
-    nothing: HashSet<(String, u32, u64)>,
+    /// What it had nothing certain to say about, by the repository asked about, the number and, if only
+    /// that is known, when the evidence was sent.
+    nothing: HashSet<(String, u32, Option<u64>)>,
     /// Open pull requests asked about by a name their repository no longer has, and the name it has now.
     moved: HashMap<(String, u32), String>,
 }
@@ -1789,11 +1790,9 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>, heard: &mut Hea
             (None, Some((owner, at))) => Some(Sought { repo: owner.to_owned(), number: pr, sent: Some(at) }),
             _ => None,
         };
-        let new = |s: &Sought| match s.sent {
-            Some(at) => !heard.nothing.contains(&(s.repo.clone(), s.number, at)),
-            // The list has it, under the name its repository has now.
-            None => heard.moved.get(&(s.repo.clone(), s.number)).is_none_or(|to| !i.pulls.iter().any(|p| p.number == s.number && p.repo.eq_ignore_ascii_case(to))),
-        };
+        // The list has it, under the name its repository has now.
+        let listed = |to: &String| i.pulls.iter().any(|p| p.number == pr && p.repo.eq_ignore_ascii_case(to));
+        let new = |s: &Sought| !heard.nothing.contains(&(s.repo.clone(), s.number, s.sent)) && (s.sent.is_some() || !heard.moved.get(&(s.repo.clone(), s.number)).is_some_and(listed));
         if let Some(sought) = sought.filter(|s| own_name(&s.repo) && new(s)) {
             todo.push((dir, repo, was.map(|t| t.state), sought));
         }
@@ -1813,11 +1812,13 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>, heard: &mut Hea
             {
                 heard.moved.insert((s.repo.clone(), s.number), to);
             }
+            // A state that says nothing new is different: asking again is how its end is heard of.
+            let nothing = told.sure && (s.sent.is_some() || told.is.is_none());
             let news = told.is.filter(|(repo, state)| if s.sent.is_some() { crate::wake::same_repo(repo, name) } else { *state != was.unwrap_or(State::Open) });
             if let Some((repo, state)) = news {
                 let _ = inbox::keep_there(dir, &There { repo, state, since: now() });
-            } else if let Some(at) = s.sent.filter(|_| told.sure) {
-                heard.nothing.insert((s.repo.clone(), s.number, at));
+            } else if nothing {
+                heard.nothing.insert((s.repo.clone(), s.number, s.sent));
             }
         }
         if until.is_some() {
