@@ -74,6 +74,24 @@ fn send_all(rt: &mut Rt) {
     arrive(rt);
 }
 
+/// Waits until the stand-in has the request and is holding the answer back.
+fn held(f: &Fake) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while sent(f).is_empty() {
+        assert!(Instant::now() < end, "the request never reached the stand-in");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the stand-in has answered, as GitHub would.
+fn answered(f: &Fake) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !f.0.join("review").exists() {
+        assert!(Instant::now() < end, "the stand-in never answered");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn write_and_send(rt: &mut Rt, words: &str) {
     press(rt, "r");
     let words = words.to_owned();
@@ -622,7 +640,7 @@ fn a_review_is_about_the_branch_it_goes_into() {
 #[test]
 fn an_answer_that_comes_late_decides_nothing_newer() {
     let f = Fake::new("o-late");
-    let add = |ask: &str| crate::cli::add(&["--repo", "shop", "--pr", "7", "--title", "T", "--ask", ask, "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &f.0).unwrap();
+    let add = |ask: &str| crate::cli::add_from(&["--repo", "shop", "--pr", "7", "--title", "T", "--ask", ask, "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &f.0, Some(&f.inbox().pulls.iter().find(|p| p.number == 7).unwrap().repo), &mut std::io::sink()).unwrap();
     add("A");
     let mut s = app(&f, 7, |_| ());
     s.receive(inbox::load_all(&f.0));
@@ -816,7 +834,7 @@ fn a_double_z_takes_back_one() {
 #[test]
 fn one_that_was_merged_does_not_hide_another_with_its_number() {
     let f = Fake::new("o-same");
-    crate::cli::add(&["--repo", "twoup", "--pr", "4", "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &f.0).unwrap();
+    crate::cli::add_from(&["--repo", "twoup", "--pr", "4", "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &f.0, Some(&f.inbox().pulls.iter().find(|p| p.number == 4).unwrap().repo), &mut std::io::sink()).unwrap();
     let story = inbox::load_all(&f.0).remove(0);
     let d = Decision { revision: story.revision, verdict: Verdict::Approved, requests: Vec::new(), head: Some("abc123".into()), repo: None, merged: true, only: Vec::new() };
     inbox::answer(&inbox::folder(&f.0, "twoup", 4), Some(&d)).unwrap();
@@ -950,7 +968,7 @@ fn a_review_that_arrived_is_found_under_newer_commits() {
 #[test]
 fn a_request_is_only_for_the_repository_it_was_written_for() {
     let f = Fake::new("o-other-repo");
-    crate::cli::add(&["--repo", "shop", "--pr", "7", "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &f.0).unwrap();
+    crate::cli::add_from(&["--repo", "shop", "--pr", "7", "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &f.0, Some(&f.inbox().pulls.iter().find(|p| p.number == 7).unwrap().repo), &mut std::io::sink()).unwrap();
     let mut s = app(&f, 7, |_| ());
     s.receive(inbox::load_all(&f.0));
     s.hear(News::Inbox(f.inbox()));
@@ -1187,10 +1205,14 @@ fn a_request_that_was_made_does_not_come_back_as_a_draft() {
     }
     // It was being sent when it closed: it arrives, and the agent can read it.
     let f = Fake::new("o-keep-leaving");
-    f.set("slow", "0.5");
+    f.set("slow", "gate");
     let mut rt = open(&f, 7);
     write_and_send(&mut rt, "Say why");
     leave(&mut rt);
+    assert_eq!(rt.state.outbox.orders[0].stage, Stage::Sending);
+    held(&f);
+    f.set("go", "1");
+    answered(&f);
     assert_eq!(rt.state.outbox.orders[0].stage, Stage::Sending);
     rt.update(|s, _| s.closing());
     assert_eq!(sent(&f).len(), 1);
@@ -1198,11 +1220,14 @@ fn a_request_that_was_made_does_not_come_back_as_a_draft() {
     assert_eq!(reply(&f, "acme/shop", "7"), "changes\nSay why");
     // It arrived about the commit before the one that is here.
     let f = Fake::new("o-keep-late");
-    f.set("slow", "0.5");
+    f.set("slow", "gate");
     let mut rt = open(&f, 7);
     write_and_send(&mut rt, "Say why");
     leave(&mut rt);
+    held(&f);
     push(&mut rt, &f, 7);
+    f.set("go", "1");
+    answered(&f);
     rt.update(|s, _| s.closing());
     assert!(sent(&f).len() == 1 && !f.0.join("drafts.json").exists());
 }

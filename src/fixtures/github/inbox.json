@@ -30,6 +30,9 @@
      "repository": {
       "nameWithOwner": "SebastianV75/twoup"
      },
+     "headRepository": {
+      "nameWithOwner": "SebastianV75/twoup"
+     },
      "commits": {
       "nodes": [
        {
@@ -72,6 +75,9 @@
      "repository": {
       "nameWithOwner": "SebastianV75/twoup"
      },
+     "headRepository": {
+      "nameWithOwner": "SebastianV75/twoup"
+     },
      "commits": {
       "nodes": [
        {
@@ -112,6 +118,9 @@
       "login": "octocat"
      },
      "repository": {
+      "nameWithOwner": "acme/shop"
+     },
+     "headRepository": {
       "nameWithOwner": "acme/shop"
      },
      "commits": {

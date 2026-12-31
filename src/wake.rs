@@ -6,7 +6,7 @@
 //! `wake.json` next to the answer, so each answer goes out once at most, whatever is closed or fails.
 
 use crate::answer::{self, Got};
-use crate::inbox::{Decision, Story, Verdict, keep, now, read};
+use crate::inbox::{self, Decision, Story, Verdict, keep, now, read};
 use crate::{cli, github};
 use rune::Waker;
 use serde::{Deserialize, Serialize};
@@ -93,9 +93,13 @@ struct Note {
     /// which had no place for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<bool>,
-    /// The commit the pull request was at when the agent first got this. Nothing if that wasn't seen.
+    /// The commit the pull request was at when the agent first got this, or when it started on its way
+    /// to it. Nothing if that wasn't seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<String>,
+    /// `add` showed it to the agent while refusing, so `at` is settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shown: bool,
     /// The person copied it, to give it to the agent by hand.
     #[serde(default)]
     copied: bool,
@@ -136,7 +140,7 @@ pub fn expect(dir: &Path, d: &Decision, wait: u64) -> io::Result<()> {
 
 fn push(v: &mut Vec<Note>, d: &Decision, wait: u64) {
     if d.verdict == Verdict::Changes && !v.iter().any(|n| n.answer == *d) {
-        v.push(Note { answer: d.clone(), due: now() + wait, since: 0, state: State::Waiting, read: Some(false), at: None, copied: false });
+        v.push(Note { answer: d.clone(), due: now() + wait, since: 0, state: State::Waiting, read: Some(false), at: None, shown: false, copied: false });
         v.drain(..v.len().saturating_sub(ANSWERS));
     }
 }
@@ -193,10 +197,7 @@ pub fn heard(dir: &Path, d: &Decision, at: Option<String>) {
     }
     let _ = edit(dir, |v| match v.iter_mut().find(|n| n.answer == *d) {
         Some(n) => {
-            // After a send that may have arrived, nobody knows when the agent first got it.
-            if !matches!(n.state, State::Sending | State::Unsure) {
-                first_got(n, at);
-            }
+            first_got(n, at);
             n.read = Some(true);
             // What came of telling it stays, for the person to see.
             if n.state == State::Waiting {
@@ -204,7 +205,23 @@ pub fn heard(dir: &Path, d: &Decision, at: Option<String>) {
             }
         }
         None => {
-            v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Read, read: Some(true), at, copied: false });
+            v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Read, read: Some(true), at, shown: false, copied: false });
+            v.drain(..v.len().saturating_sub(ANSWERS));
+        }
+    });
+}
+
+/// `add` refused and showed this request. The agent still has to read it with `twoup reply`, but what it
+/// pushes from now on is its answer.
+pub fn shown(dir: &Path, d: &Decision, at: Option<String>) {
+    let _ = edit(dir, |v| match v.iter_mut().find(|n| n.answer == *d) {
+        Some(n) => {
+            first_got(n, at);
+            n.shown = true;
+        }
+        // Its note is gone if the pull request was closed before it went out, and then opened again.
+        None => {
+            v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Nowhere, read: Some(false), at, shown: true, copied: false });
             v.drain(..v.len().saturating_sub(ANSWERS));
         }
     });
@@ -214,7 +231,7 @@ pub fn heard(dir: &Path, d: &Decision, at: Option<String>) {
 pub fn copied(dir: &Path, d: &Decision) {
     let _ = edit(dir, |v| match v.iter_mut().find(|n| n.answer == *d) {
         Some(n) => n.copied = true,
-        None => v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Nowhere, read: Some(false), at: None, copied: true }),
+        None => v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Nowhere, read: Some(false), at: None, shown: false, copied: true }),
     });
 }
 
@@ -239,9 +256,9 @@ pub fn got_at(dir: &Path, d: &Decision) -> Option<String> {
 }
 
 /// Keeps the commit the agent is getting this at. Only the first time counts, and not after it may have
-/// had it by other means: it could have pushed for it already.
+/// had it by other means, such as a send that may have arrived: it could have pushed for it already.
 fn first_got(n: &mut Note, at: Option<String>) {
-    if n.got() == Got::No {
+    if n.got() == Got::No && !n.shown && !matches!(n.state, State::Sending | State::Unsure) {
         n.at = at;
     }
 }
@@ -249,8 +266,10 @@ fn first_got(n: &mut Note, at: Option<String>) {
 /// The commit the list has the pull request at. Nothing if it can't tell, and on somebody else's, where
 /// the author got the request on GitHub.
 pub fn commit(root: &Path, dir: &Path, d: &Decision) -> Option<String> {
-    let (repo, pr) = about(dir, d)?;
-    let pull = github::known(root, &whole(root, &repo, pr, d)?, pr).ok().flatten()?;
+    let of = about(dir, d)?;
+    // If that one turns out to be another, its commit is none of this one, and says nothing.
+    let maybe = github::unsure(root, &of.repo, of.owner.as_deref(), of.pr);
+    let pull = maybe.or_else(|| github::known(root, &whole(root, &of)?, None, of.pr).ok().flatten())?;
     pull.mine.then_some(pull.head_sha)
 }
 
@@ -530,43 +549,61 @@ fn message(repo: &str, pr: u32, add: &str, d: &Decision) -> String {
     )
 }
 
-/// Which pull request a folder of the inbox is about, as `twoup reply` names it.
-fn about(dir: &Path, d: &Decision) -> Option<(String, u32)> {
+/// A pull request, as `twoup reply` names it.
+struct About {
+    repo: String,
+    /// See [`github::Pull::named`].
+    owner: Option<String>,
+    pr: u32,
+}
+
+/// Which pull request a folder of the inbox is about.
+fn about(dir: &Path, d: &Decision) -> Option<About> {
     // An answer about another repository may be next to a story: see `inbox::folder`.
     let of = |s: &Story| d.repo.as_ref().is_none_or(|r| same_repo(r, &s.repo));
     if let Some(s) = read::<Story>(&dir.join("story.json")).filter(of) {
-        return Some((s.repo, s.pr));
+        return Some(About { repo: s.repo, owner: s.owner, pr: s.pr });
     }
-    Some((d.repo.clone()?, dir.file_name()?.to_str()?.rsplit_once('-')?.1.parse().ok()?))
+    Some(About { repo: d.repo.clone()?, owner: None, pr: dir.file_name()?.to_str()?.rsplit_once('-')?.1.parse().ok()? })
 }
 
 /// The name with its owner of a repository an agent left it out of, if only one can be meant.
-fn whole(root: &Path, repo: &str, pr: u32, d: &Decision) -> Option<String> {
+fn whole(root: &Path, About { repo, owner, pr }: &About) -> Option<String> {
     if repo.contains('/') {
-        return Some(repo.into());
+        return Some(repo.clone());
     }
-    let listed = read::<github::Inbox>(&root.join("github/inbox.json")).map(|i| i.pulls).unwrap_or_default();
-    let mut names: Vec<String> = listed.into_iter().filter(|p| p.named(repo, pr)).map(|p| p.repo).collect();
-    // One answered with its commit in view is the one in the list. Any other may be of a project here
-    // that is only called the same.
-    if d.head.is_none() || names.is_empty() {
-        let all: Projects = read(&root.join(PROJECTS)).unwrap_or_default();
-        names.extend(all.into_keys().filter(|name| name.contains('/') && same_repo(name, repo)));
-    }
+    let listed = github::numbered(root, *pr).into_iter();
+    let names: Vec<String> = match owner {
+        Some(o) => {
+            let about: Vec<_> = listed.filter(|p| p.named(repo, Some(o), *pr)).map(|p| p.repo).collect();
+            // It was sent from there, so a project here that is only called the same isn't it.
+            if about.is_empty() { vec![o.clone()] } else { about }
+        }
+        None => {
+            // Only a project here says whose it may be, unless the list has another one called the same.
+            let all: Projects = read(&root.join(PROJECTS)).unwrap_or_default();
+            let mut names: Vec<_> = all.into_keys().filter(|name| name.contains('/') && same_repo(name, repo)).collect();
+            if !names.is_empty() {
+                names.extend(listed.filter(|p| p.called(repo)).map(|p| p.repo));
+            }
+            names
+        }
+    };
     let one = names.first()?.clone();
     names.iter().all(|n| n.eq_ignore_ascii_case(&one)).then_some(one)
 }
 
 /// The thread to tell and the repository with its owner, or what came of looking for it.
-fn reach(t3: &T3, root: &Path, (repo, pr): &(String, u32), d: &Decision) -> Result<(String, String), State> {
+fn reach(t3: &T3, root: &Path, of: &About) -> Result<(String, String), State> {
     // Another repository may be called the same, and this would go to whoever works there.
-    let whole = whole(root, repo, *pr, d).ok_or_else(|| State::Failed(format!("Twoup can't tell whose repository {repo} is. The agent can send it as owner/{repo}")))?;
+    let About { repo, pr, .. } = of;
+    let whole = whole(root, of).ok_or_else(|| State::Failed(format!("Twoup can't tell whose repository {repo} is. The agent can send it as owner/{repo}")))?;
     let to = t3.maker(&whole, *pr, &folders(root, &whole)).map_err(State::Failed)?;
     Ok((to, whole))
 }
 
 /// Tells the agent. The answer is about `repo` as the agent wrote it, and `whole` with its owner.
-fn tell(t3: &T3, (to, whole): &(String, String), (repo, pr): &(String, u32), d: &Decision) -> State {
+fn tell(t3: &T3, (to, whole): &(String, String), About { repo, pr, .. }: &About, d: &Decision) -> State {
     match t3.run(&["thread", "send", to, "-"], Some(&message(whole, *pr, repo, d))) {
         Ran::Done(_) => State::Sent,
         Ran::Never(why) => State::Failed(why),
@@ -592,6 +629,12 @@ fn fresh(root: &Path, n: &Note, began: u64) -> Result<bool, String> {
     if now() > began.max(n.due) + PATIENCE { Err("Twoup could not read GitHub to see if it is still open".into()) } else { Ok(false) }
 }
 
+/// Whether GitHub said that the pull request of evidence sent from a known repository is open, when only
+/// one that is called the same is in the list.
+fn found_open(dir: &Path, of: &About) -> bool {
+    of.owner.is_some() && inbox::there(dir).is_some_and(|t| t.state == github::State::Open)
+}
+
 /// Goes through every pull request once. Only who has the lock of [`watch`] may do this.
 fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
     for dir in folders_in(root) {
@@ -603,6 +646,12 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
             if n.state != State::Waiting || n.due > now() {
                 continue;
             }
+            let about = about(&dir, &n.answer);
+            // The next list says whose thread this is for. Without GitHub there won't be one. Until then
+            // there is nothing to give up on: without network it may take hours.
+            if !github::off() && about.as_ref().is_some_and(|of| github::unsure(root, &of.repo, of.owner.as_deref(), of.pr).is_some()) {
+                continue;
+            }
             match fresh(root, &n, began) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -611,37 +660,43 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
                     continue;
                 }
             }
-            let about = about(&dir, &n.answer);
             // The list may be incomplete, and it could have been merged since.
-            if (n.since > 0 || now() > n.due + STALE) && n.answer.head.is_some() && about.as_ref().is_some_and(|(repo, pr)| github::head(root, repo, *pr).is_err()) {
+            if (n.since > 0 || now() > n.due + STALE) && n.answer.head.is_some() && about.as_ref().is_some_and(|of| github::head(root, &of.repo, of.owner.as_deref(), of.pr).is_err() && !found_open(&dir, of)) {
                 let _ = edit(&dir, |v| set(v, &n.answer, &State::Waiting, State::Failed("Twoup could not find it on GitHub to see if it is still open".into())));
                 continue;
             }
-            let Some(pr) = about.filter(|(repo, pr)| counts(root, repo, *pr, &n.answer)) else {
+            let Some(pr) = about.filter(|of| counts(root, of, &n.answer)) else {
                 drop_stale(root, &dir, &n.answer);
                 continue;
             };
             // It takes a while, so it still waits: until it is sent it can be read or taken back.
             let t3 = find();
-            let to = match t3.as_ref().ok_or(State::Nowhere).and_then(|t3| Ok((t3, reach(t3, root, &pr, &n.answer)?))) {
+            let to = match t3.as_ref().ok_or(State::Nowhere).and_then(|t3| Ok((t3, reach(t3, root, &pr)?))) {
                 Ok(to) => to,
                 Err(end) => {
                     let _ = edit(&dir, |v| set(v, &n.answer, &State::Waiting, end));
                     continue;
                 }
             };
+            // Seen before it goes: what the agent pushes once it has it comes after. It is kept from the
+            // start, since the agent may read it before T3 Code answers.
+            let at = commit(root, &dir, &n.answer);
             // Taken back, held, read, replaced or done since it was looked at.
             let mine = edit(&dir, |v| {
-                v.iter().any(|o| o.answer == n.answer && o.due <= now()) && counts(root, &pr.0, pr.1, &n.answer) && set(v, &n.answer, &State::Waiting, State::Sending)
+                let go = v.iter().any(|o| o.answer == n.answer && o.due <= now()) && counts(root, &pr, &n.answer);
+                if go {
+                    v.iter_mut().filter(|o| o.answer == n.answer && o.state == State::Waiting).for_each(|o| first_got(o, at.clone()));
+                }
+                go && set(v, &n.answer, &State::Waiting, State::Sending)
             });
             // Without having written it down it could go out again.
             let Ok(true) = mine else { continue };
-            // Seen before it goes: what the agent pushes once it has it comes after.
-            let at = commit(root, &dir, &n.answer);
             let end = tell(to.0, &to.1, &pr, &n.answer);
             let _ = edit(&dir, |v| {
-                if end == State::Sent {
-                    v.iter_mut().filter(|o| o.answer == n.answer).for_each(|o| first_got(o, at.clone()));
+                // It surely didn't arrive, so the commit it was at then says nothing, unless the agent
+                // got it some other way meanwhile.
+                if matches!(end, State::Failed(_)) {
+                    v.iter_mut().filter(|o| o.answer == n.answer && o.read != Some(true) && !o.shown).for_each(|o| o.at = None);
                 }
                 set(v, &n.answer, &State::Sending, end)
             });
@@ -652,7 +707,7 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
 /// Drops a waiting note that no longer counts, checking again under the lock in case its answer just landed.
 fn drop_stale(root: &Path, dir: &Path, d: &Decision) {
     let _ = edit(dir, |v| {
-        if !about(dir, d).is_some_and(|(repo, pr)| counts(root, &repo, pr, d)) {
+        if !about(dir, d).is_some_and(|of| counts(root, &of, d)) {
             // Without its note, one that was given by hand would look like nobody had it.
             v.retain(|o| o.answer != *d || o.state != State::Waiting || o.copied);
             set(v, d, &State::Waiting, State::Nowhere);
@@ -661,8 +716,8 @@ fn drop_stale(root: &Path, dir: &Path, d: &Decision) {
 }
 
 /// It still is the answer `reply` gives, and the person still waits for the agent.
-fn counts(root: &Path, repo: &str, pr: u32, d: &Decision) -> bool {
-    cli::look(root, repo, pr, None).is_ok_and(|now| now.is_some_and(|(is, known)| is == *d && known.gives(d) && known.counts(d)))
+fn counts(root: &Path, of: &About, d: &Decision) -> bool {
+    cli::look(root, &of.repo, of.pr, None).is_ok_and(|now| now.is_some_and(|(is, known)| is == *d && known.gives(d) && known.counts(d)))
 }
 
 /// What came of an answer.

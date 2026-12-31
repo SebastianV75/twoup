@@ -1739,6 +1739,7 @@ fn a_request_in_other_capitals_or_short_name_while_add_is_saving_is_never_lost()
     send_five(&dir, "app", "Story").unwrap();
     let pull = |repo: &str| crate::github::Pull {
         repo: repo.into(),
+        from: Some(repo.into()),
         number: 5,
         head_sha: "abc".into(),
         base_sha: String::new(),
@@ -1764,11 +1765,23 @@ fn a_request_in_other_capitals_or_short_name_while_add_is_saving_is_never_lost()
     inbox::keep(
         &gh,
         "inbox.json",
-        &crate::github::Inbox { login: "me".into(), read: 0, pulls: vec![pull("Acme/App"), pull("Beta/App")], more: 0, refused: None },
+        &crate::github::Inbox { login: "me".into(), read: 0, pulls: vec![pull("Acme/App"), pull("Beta/App")], more: 0, refused: None, forks: true },
     )
     .unwrap();
     inbox::answer(&inbox::folder(&dir.0, "Acme/App", 5), Some(&about_five(Some("Acme/App"), 0, &["Bigger"]))).unwrap();
     assert_eq!(read_five(&dir, "Acme/App"), "changes\nBigger");
+
+    // One sent from another owner blocks nobody else, and one from the same still does.
+    for (owner, blocks) in [("Acme/App", false), ("beta/app", true)] {
+        let dir = Dir::new(&format!("short-owned-{blocks}"));
+        send_five(&dir, "app", "Story").unwrap();
+        inbox::Story { owner: Some(owner.into()), ..inbox::Story::load(&dir.0, "app", 5).unwrap() }.save(&dir.0).unwrap();
+        let gh = dir.0.join("github");
+        std::fs::create_dir_all(&gh).unwrap();
+        inbox::keep(&gh, "inbox.json", &crate::github::Inbox { pulls: vec![pull("Beta/App")], ..Default::default() }).unwrap();
+        let done = inbox::answer(&inbox::folder(&dir.0, "Beta/App", 5), Some(&about_five(Some("Beta/App"), 0, &["Bigger"])));
+        assert_eq!(done.is_err(), blocks, "{owner}");
+    }
 }
 
 #[test]
@@ -2484,6 +2497,56 @@ fn captures_waiting_at_launch_are_decoded_at_the_size_of_the_window() {
     for i in rt.state.shots.iter().map(|i| i.as_ref().expect("a capture")) {
         i.wait().unwrap();
         assert_eq!(i.with_mip(0, |w, h, _| (w, h)), Some((1024, 640)));
+    }
+}
+
+#[test]
+fn captures_wait_for_cpu_boot_to_hand_over_or_settle() {
+    let dir = Dir::new("cpu-boot-wait");
+    let png = dir.0.join("shot.png");
+    let (w, h) = (320, 200);
+    std::fs::write(&png, rune::encode_png_rgba8(w, h, &page(w, h, &[[20, 20, 40, 40]]).rgba).unwrap()).unwrap();
+    let png = png.to_str().unwrap();
+    dir.add(&["--before", png, "--after", png]).unwrap();
+
+    for settle_to_gpu in [true, false] {
+        let mut app = App::new();
+        app.root = dir.0.clone();
+        let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w2 = woke.clone();
+        app.wake = Some(Arc::new(move || w2.store(true, std::sync::atomic::Ordering::SeqCst)));
+        let (tx, rx) = channel();
+        app.arrivals = Some(rx);
+        tx.send(inbox::load_all(&dir.0)).unwrap();
+
+        let mut rt = Runtime::new(app, view::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.poll = Some(poll);
+        rt.set_renderer_kind(rune::RendererKind::Cpu);
+        settle(&mut rt);
+
+        assert!(rt.state.cpu_boot.get(), "still booting on CPU");
+        assert_eq!(rt.state.scale.get(), 0.0);
+        assert!(rt.state.shots.iter().all(Option::is_none), "open captures wait for handover");
+        assert!(rt.state.thumbs.borrow().is_empty(), "row thumbnails wait for handover");
+        assert!(rt.state.files.borrow().is_empty(), "no PNG read during CPU boot");
+
+        woke.store(false, std::sync::atomic::Ordering::SeqCst);
+        if settle_to_gpu {
+            rt.set_renderer_kind(rune::RendererKind::Gpu);
+            rt.set_render_tier(Some(rune::RenderTier::HardwareGpu));
+        } else {
+            rt.set_render_tier(Some(rune::RenderTier::SoftwareCpu));
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst), "handover wakes poll to load shots");
+        settle(&mut rt);
+        wait_for_shots(&mut rt.state);
+        settle(&mut rt);
+
+        assert!(!rt.state.cpu_boot.get());
+        assert_eq!(rt.state.scale.get(), 1.0);
+        assert!(rt.state.shots.iter().all(Option::is_some), "captures load once settled");
+        assert!(!rt.state.thumbs.borrow().is_empty(), "thumbnails load once settled");
     }
 }
 
@@ -3264,6 +3327,7 @@ mod delicate {
     fn pull(number: u32, files: u32, paths: &[&str], reading: Reading) -> Pull {
         Pull {
             repo: "acme/shop".into(),
+            from: Some("acme/shop".into()),
             number,
             head_sha: "abc".into(),
             base_sha: String::new(),
@@ -3287,7 +3351,7 @@ mod delicate {
     }
 
     fn list(pulls: Vec<Pull>, read: u64) -> News {
-        News::Inbox(Inbox { login: "me".into(), read, pulls, more: 0, refused: None })
+        News::Inbox(Inbox { login: "me".into(), read, pulls, more: 0, refused: None, forks: true })
     }
 
     fn at(s: &App, number: u32) -> usize {

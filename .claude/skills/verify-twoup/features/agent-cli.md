@@ -31,5 +31,9 @@ $E/bin/twoup reply --repo acme/shop --pr 12 --wait 2; echo "exit $?"   # waiting
 - HTML files and addresses are captured with a Chromium-based browser (`TWOUP_BROWSER` names
   another). PNGs need none.
 - Give `--repo`, `--pr` and `--title`, or `add` asks `gh` about the branch you are on.
+- `--repo NAME` without the owner only works in a checkout of it on GitHub. In a fork with `origin` and
+  `upstream`, or with a fork in another remote, `add` may ask which of the two; the cases are in `tests/add.rs`.
+  With `TWOUP_GH=off` only the list is read; point `TWOUP_GH` at a stand-in to have `add` ask about a
+  number the list lacks.
 - Only the window writes an answer. `approved`, `merged`, `closed` and `changes` are covered by `cargo test`.
 - `reply --wait` blocks until the time is up: keep it short.

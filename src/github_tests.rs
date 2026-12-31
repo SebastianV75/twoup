@@ -1331,10 +1331,10 @@ fn a_real_pr_shows_its_code_and_offers_what_can_be_done() {
     }
 }
 
-/// Sends a story the way an agent does.
+/// Sends a story the way an agent does in a checkout of the repository of these tests.
 pub fn send(fake: &Fake, repo: &str, pr: &str) {
     let args = ["--repo", repo, "--pr", pr, "--title", "From the agent", "--agent", "Ada", "--metric", "Load,900,300,ms"];
-    crate::cli::add(&args.map(String::from), &fake.0).unwrap();
+    crate::cli::add_from(&args.map(String::from), &fake.0, Some("SebastianV75/twoup"), &mut io::sink()).unwrap();
 }
 
 #[test]
@@ -1413,9 +1413,583 @@ fn a_short_name_joins_nothing_when_one_of_two_is_taken() {
     s.receive(inbox::load_all(&fake.0));
     let at = row(&s, 4);
     assert!(s.story(at).is_some());
-    send(&fake, "twoup", "4");
+    send_from(&fake, None, "Load,900,300,ms");
     s.receive(inbox::load_all(&fake.0));
     assert_eq!((s.stories.len(), s.count(None)), (2, 5), "it could be about the other one");
+}
+
+/// The same, from a checkout of `owner`.
+fn send_from(fake: &Fake, owner: Option<&str>, load: &str) {
+    let args = ["--repo", "twoup", "--pr", "4", "--title", "From the agent", "--agent", "Ada", "--metric", load];
+    crate::cli::add_from(&args.map(String::from), &fake.0, owner, &mut io::sink()).unwrap();
+}
+
+/// The recorded list, with #4 made from `from`.
+fn from_fork(from: Option<&str>) -> String {
+    let mut v: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+    v["data"]["mine"]["nodes"][0]["headRepository"] = from.map_or(Value::Null, |r| json!({ "nameWithOwner": r }));
+    v.to_string()
+}
+
+#[test]
+fn evidence_from_another_owner_stays_apart_and_from_a_fork_joins() {
+    const HERE: &str = "SebastianV75/twoup";
+    let cases = [
+        // Sent from, made from, and whether they are the same.
+        (Some("acme/twoup"), Some(HERE), false),
+        (Some("acme/twoup"), Some("someone/twoup"), false),
+        (Some("acme/twoup"), None, false),
+        (Some(HERE), Some(HERE), true),
+        (Some("sebastianv75/TWOUP"), Some(HERE), true),
+        (Some("me/twoup"), Some("me/twoup"), true),
+        (Some("Me/Twoup"), Some("me/twoup"), true),
+        (Some(HERE), Some("me/twoup"), true),
+        // From before Twoup wrote down where it was sent from: it may be of anyone's.
+        (None, Some(HERE), false),
+        (None, Some("me/twoup"), false),
+        (None, None, false),
+    ];
+    for (n, (owner, from, joins)) in cases.into_iter().enumerate() {
+        for story_first in [true, false] {
+            let what = format!("{owner:?} {from:?} {story_first}");
+            let fake = Fake::new(&format!("owner-{n}-{story_first}"));
+            fake.set("inbox.json", &from_fork(from));
+            send_from(&fake, owner, "Load,900,300,ms");
+            let mut s = fake.app();
+            if story_first {
+                s.receive(inbox::load_all(&fake.0));
+            }
+            look(&fake, &mut s);
+            s.receive(inbox::load_all(&fake.0));
+            assert_eq!((s.count(None), s.story(row(&s, 4)).is_some()), (if joins { 3 } else { 4 }, joins), "{what}");
+
+            // It leaves the list, which is when the window writes down whose it was.
+            let mut left: Value = serde_json::from_str(&from_fork(from)).unwrap();
+            left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+            fake.set("inbox.json", &left.to_string());
+            fake.set("states.json", r#"{"data":{"p0":{"pullRequest":{"state":"MERGED"}}}}"#);
+            look(&fake, &mut s);
+            let there = inbox::there(&inbox::folder(&fake.0, "twoup", 4)).map(|t| (t.repo, t.state));
+            assert_eq!(there, joins.then(|| (HERE.to_owned(), State::Merged)), "{what}");
+        }
+    }
+}
+
+#[test]
+fn with_two_of_that_name_evidence_joins_the_one_it_was_sent_from() {
+    let fake = Fake::new("two-owned");
+    send_from(&fake, Some("someone/twoup"), "Load,900,300,ms");
+    let mut i = fake.inbox();
+    i.pulls.push(Pull { repo: "someone/twoup".into(), from: Some("someone/twoup".into()), ..i.pulls[0].clone() });
+    let mut s = opened(&fake);
+    s.hear(News::Inbox(i));
+    let with: Vec<_> = (0..s.prs.len()).filter(|&at| s.story(at).is_some()).map(|at| s.prs[at].repo).collect();
+    assert_eq!((with, s.count(None)), (vec!["someone/twoup"], 4));
+}
+
+/// A checkout of `origin`, and of `upstream` if it is a fork.
+fn checkout(fake: &Fake, origin: &str, upstream: Option<&str>) -> PathBuf {
+    let at = fake.0.join("checkout").join(origin);
+    fs::create_dir_all(&at).unwrap();
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&at).args(args).status().unwrap().success());
+    git(&["init", "-q"]);
+    for (name, repo) in [("origin", Some(origin)), ("upstream", upstream)] {
+        if let Some(repo) = repo {
+            git(&["remote", "add", name, &format!("https://github.com/{repo}.git")]);
+        }
+    }
+    at
+}
+
+/// Sends evidence for #4 from the folder `at`, naming the repository only if `repo` does.
+fn send_in(fake: &Fake, at: &Path, repo: Option<&str>) -> Result<String, String> {
+    let named = repo.map(|r| format!("--repo={r}"));
+    let args = named.into_iter().chain(["--pr=4", "--title=From the agent", "--metric=Load,900,300,ms"].map(String::from)).collect::<Vec<_>>();
+    crate::cli::add_here(&args, &fake.0, at, &mut io::sink())
+}
+
+fn reply_in(fake: &Fake, at: &Path, repo: Option<&str>) -> Result<String, String> {
+    let named = repo.map(|r| format!("--repo={r}"));
+    let args = named.into_iter().chain(["--pr=4".to_owned()]).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    crate::cli::reply_here(&args, &fake.0, at, &mut out, &mut io::sink()).map(|_| String::from_utf8(out).unwrap().trim_end().to_owned())
+}
+
+/// Keeps a list with #4 of each of these, made from the other repository named, and nothing else.
+fn list_4(fake: &Fake, pulls: &[(&str, &str)]) -> Inbox {
+    let i = fake.inbox();
+    let pulls = pulls.iter().map(|&(repo, from)| Pull { repo: repo.into(), from: Some(from.into()), ..i.pulls[0].clone() }).collect();
+    let i = Inbox { pulls, forks: true, read: now(), ..i };
+    fs::create_dir_all(fake.0.join("github")).unwrap();
+    keep(&fake.0.join("github"), "inbox.json", &i).unwrap();
+    i
+}
+
+/// The repositories whose #4 shows evidence, once the window has that list.
+fn joined(fake: &Fake, i: &Inbox) -> Vec<&'static str> {
+    let mut s = opened(fake);
+    s.hear(News::Inbox(i.clone()));
+    (0..s.prs.len()).filter(|&at| s.on_github(at).is_some() && s.story(at).is_some()).map(|at| s.prs[at].repo).collect()
+}
+
+#[test]
+fn evidence_from_inside_a_fork_never_joins_the_original() {
+    let (mine, original) = ("me/app", "acme/app");
+    for repo in [Some("app"), None] {
+        // Both have a #4: it asks, and saves nothing until it is told.
+        let fake = Fake::new(&format!("inside-both-{}", repo.is_some()));
+        let at = checkout(&fake, mine, Some(original));
+        let i = list_4(&fake, &[(original, original), (mine, mine)]);
+        let e = send_in(&fake, &at, repo).unwrap_err();
+        assert!(e.contains("--repo acme/app or --repo me/app"), "{e}");
+        assert!(inbox::load_all(&fake.0).is_empty());
+        send_in(&fake, &at, Some(mine)).unwrap();
+        assert_eq!(joined(&fake, &i), [mine]);
+        assert_eq!(reply_in(&fake, &at, repo).unwrap(), "waiting");
+
+        // The list doesn't have the one of the fork yet: only that of the original, made by somebody else.
+        let fake = Fake::new(&format!("inside-late-{}", repo.is_some()));
+        let at = checkout(&fake, mine, Some(original));
+        send_in(&fake, &at, repo).unwrap();
+        let i = list_4(&fake, &[(original, "bob/app")]);
+        assert!(joined(&fake, &i).is_empty());
+        assert!(send_in(&fake, &at, repo).unwrap_err().contains("--repo acme/app"));
+        assert_eq!(reply_in(&fake, &at, repo).unwrap(), "waiting");
+        let i = list_4(&fake, &[(original, "bob/app"), (mine, mine)]);
+        assert_eq!(joined(&fake, &i), [mine]);
+    }
+}
+
+#[test]
+fn a_list_with_only_the_one_of_the_fork_does_not_say_it_is_that_one() {
+    let (mine, original) = ("me/app", "acme/app");
+    for repo in [Some("app"), None] {
+        // The one just opened in the original, from this fork, is not in the list yet.
+        let fake = Fake::new(&format!("stale-{}", repo.is_some()));
+        let at = checkout(&fake, mine, Some(original));
+        let i = list_4(&fake, &[(mine, mine)]);
+        assert!(send_in(&fake, &at, repo).is_err_and(|e| e.contains("--repo acme/app or --repo me/app")), "{repo:?}");
+        assert!(joined(&fake, &i).is_empty());
+        send_in(&fake, &at, Some(original)).unwrap();
+        assert!(joined(&fake, &i).is_empty());
+        assert_eq!(joined(&fake, &list_4(&fake, &[(mine, mine), (original, mine)])), [original]);
+
+        // The same once the fork has evidence of its own, under either name: nothing is written over it.
+        for (n, (first, listed)) in [(Some("app"), true), (Some(mine), true), (Some(mine), false)].into_iter().enumerate() {
+            let what = format!("{repo:?} {first:?} {listed}");
+            let fake = Fake::new(&format!("stale-own-{n}-{}", repo.is_some()));
+            let at = checkout(&fake, mine, Some(original));
+            send_in(&fake, &at, first).unwrap();
+            if listed {
+                list_4(&fake, &[(mine, mine)]);
+            }
+            let args = repo.map(|r| format!("--repo={r}")).into_iter().chain(["--pr=4".into(), "--metric=Load,900,1,ms".into()]).collect::<Vec<_>>();
+            let done = crate::cli::add_here(&args, &fake.0, &at, &mut io::sink());
+            assert!(done.is_err_and(|e| e.contains("--repo acme/app or --repo me/app")), "{what}");
+            // Told that it is that one, it goes on.
+            let args = ["--repo=me/app", "--pr=4", "--metric=Load,900,1,ms"].map(String::from);
+            assert!(crate::cli::add_here(&args, &fake.0, &at, &mut io::sink()).unwrap().contains("revision 2"), "{what}");
+        }
+    }
+}
+
+#[test]
+fn evidence_from_a_fork_still_joins_the_original_it_made_a_pull_request_in() {
+    let (mine, original) = ("me/app", "acme/app");
+    for repo in [Some("app"), None] {
+        for listed_first in [true, false] {
+            let what = format!("{repo:?} {listed_first}");
+            let fake = Fake::new(&format!("outside-{}-{listed_first}", repo.is_some()));
+            let at = checkout(&fake, mine, Some(original));
+            if listed_first {
+                list_4(&fake, &[(original, mine)]);
+            }
+            send_in(&fake, &at, repo).unwrap();
+            let i = list_4(&fake, &[(original, mine)]);
+            assert_eq!(joined(&fake, &i), [original], "{what}");
+            // The same one goes on, also by its whole name.
+            for (n, again) in [repo, Some(original)].into_iter().enumerate() {
+                let load = format!("--metric=Load,900,{n},ms");
+                let args = again.map(|r| format!("--repo={r}")).into_iter().chain(["--pr=4".into(), load]).collect::<Vec<_>>();
+                let said = crate::cli::add_here(&args, &fake.0, &at, &mut io::sink()).unwrap();
+                assert!(said.contains(&format!("revision {}", n + 2)), "{what}: {said}");
+                assert_eq!(reply_in(&fake, &at, again).unwrap(), "waiting", "{what}");
+            }
+            // It left the list, and its answer is still found.
+            let story = inbox::load_all(&fake.0).remove(0);
+            let dir = inbox::folder(&fake.0, &story.repo, 4);
+            inbox::keep_there(&dir, &There { repo: original.into(), state: State::Merged, since: now() }).unwrap();
+            list_4(&fake, &[]);
+            assert_eq!(reply_in(&fake, &at, repo).unwrap(), "merged", "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_short_name_is_refused_where_nothing_says_whose_it_is() {
+    let fake = Fake::new("whose");
+    let i = list_4(&fake, &[("beta/app", "beta/app")]);
+    let outside = fake.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let other = checkout(&fake, "acme/other", None);
+    for at in [&outside, &other] {
+        let e = send_in(&fake, at, Some("app")).unwrap_err();
+        assert!(e.contains("--repo OWNER/app"), "{e}");
+        assert!(inbox::load_all(&fake.0).is_empty());
+    }
+    send_in(&fake, &other, Some("beta/app")).unwrap();
+    assert_eq!(joined(&fake, &i), ["beta/app"]);
+}
+
+#[test]
+fn saved_evidence_that_says_nobody_stays_apart_with_its_answer() {
+    let fake = Fake::new("nobodys");
+    crate::cli::add(&["--repo=app", "--pr=4", "--title=T", "--metric=Load,900,300,ms"].map(String::from), &fake.0).unwrap();
+    let i = list_4(&fake, &[("beta/app", "beta/app")]);
+    assert!(joined(&fake, &i).is_empty());
+    let mut s = opened(&fake);
+    s.hear(News::Inbox(i.clone()));
+    let at = (0..s.prs.len()).find(|&at| s.story(at).is_some()).unwrap();
+    assert_eq!((s.group(at), s.count(None)), (Some(Group::Decide), 2), "it can still be answered");
+    s.open(at);
+    write_request(&mut s, "Bigger");
+    s.send();
+    let here = checkout(&fake, "beta/app", None);
+    assert_eq!(reply_in(&fake, &here, Some("app")).unwrap(), "changes\nBigger");
+    // Sending again from a checkout says how to put it with its own.
+    let args = ["--repo=app", "--pr=4", "--metric=Load,900,200,ms"].map(String::from);
+    let said = crate::cli::add_here(&args, &fake.0, &here, &mut io::sink()).unwrap();
+    assert!(said.contains("revision 2") && said.contains("--repo beta/app to put it"), "{said}");
+    assert!(joined(&fake, &i).is_empty());
+    send_in(&fake, &here, Some("beta/app")).unwrap();
+    assert_eq!(joined(&fake, &i), ["beta/app"]);
+    assert_eq!(inbox::load_all(&fake.0).len(), 2);
+}
+
+/// The list as an earlier version kept it, with what it can't say.
+fn older(i: &Inbox) -> Inbox {
+    let pulls = i.pulls.iter().map(|p| Pull { from: None, ..p.clone() }).collect();
+    Inbox { pulls, forks: false, ..i.clone() }
+}
+
+/// The list with #4 made from the fork `me/twoup`.
+fn from_me(fake: &Fake) -> Inbox {
+    let mut i = fake.inbox();
+    i.pulls[0].from = Some("me/twoup".into());
+    i
+}
+
+fn write_request(s: &mut App, words: &str) {
+    s.start_request();
+    s.note = rune::TextEdit::new(words.to_owned());
+}
+
+#[test]
+fn evidence_from_a_fork_joins_once_an_older_list_is_read_again() {
+    // What the person does with it in between.
+    for (n, act) in ["", "write", "write and leave", "ask"].into_iter().enumerate() {
+        for story_first in [true, false] {
+            let fake = Fake::new(&format!("older-list-{n}-{story_first}"));
+            send_from(&fake, Some("me/twoup"), "Load,900,300,ms");
+            let i = from_me(&fake);
+            let mut s = fake.app();
+            if story_first {
+                s.receive(inbox::load_all(&fake.0));
+            }
+            s.hear(News::Inbox(older(&i)));
+            s.receive(inbox::load_all(&fake.0));
+            // One row, so there is one place to answer.
+            let at = numbered(&s, 4);
+            let rows = |s: &App| (PRS.len()..s.prs.len()).filter(|&at| s.prs[at].id == 4 && s.group(at).is_some()).collect::<Vec<_>>();
+            let at = if s.story(at).is_some() { at } else { *rows(&s).last().unwrap() };
+            assert_eq!((rows(&s), s.on_github(at).is_none()), (vec![at], true), "{act}");
+            s.open(at);
+            if !act.is_empty() {
+                write_request(&mut s, "Bigger");
+            }
+            match act {
+                "write and leave" => s.put_away(),
+                "ask" => s.send(),
+                _ => {}
+            }
+            s.waiting_open = true;
+            for _ in 0..2 {
+                s.hear(News::Inbox(i.clone()));
+                assert_eq!((rows(&s), s.on_github(at).is_some(), s.story(at).is_some()), (vec![at], true, true), "{act}");
+            }
+            match act {
+                "write" => assert!(s.composing && s.sel == at && s.note.text.to_string() == "Bigger"),
+                "write and leave" => {
+                    s.open(at);
+                    s.start_request();
+                    assert_eq!(s.note.text.to_string(), "Bigger");
+                }
+                "ask" => {
+                    assert_eq!((s.status[at], s.asked[at].clone()), (Status::Agent, vec!["Bigger".to_owned()]));
+                    let mut out = Vec::new();
+                    crate::cli::hand_over_from(&["--repo", "twoup", "--pr", "4"].map(String::from), &fake.0, Some("me/twoup"), &mut out, &mut io::sink()).unwrap();
+                    assert_eq!(String::from_utf8(out).unwrap().trim_end(), "changes\nBigger");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn what_was_being_written_is_offered_again_once_the_evidence_joins() {
+    let fake = Fake::new("older-draft");
+    send_from(&fake, Some("me/twoup"), "Load,900,300,ms");
+    let i = from_me(&fake);
+    // Closed while it was apart, and opened with the new list.
+    let mut s = opened(&fake);
+    s.hear(News::Inbox(older(&i)));
+    let at = numbered(&s, 4);
+    s.open(at);
+    write_request(&mut s, "Bigger");
+    s.closing();
+    let mut s = opened(&fake);
+    s.hear(News::Inbox(i));
+    s.open(row(&s, 4));
+    s.start_request();
+    assert_eq!(s.note.text.to_string(), "Bigger");
+}
+
+#[test]
+fn an_older_list_takes_away_no_row_that_is_being_answered() {
+    let fake = Fake::new("older-busy");
+    let i = from_me(&fake);
+    let mut s = fake.app();
+    s.hear(News::Inbox(older(&i)));
+    let at = row(&s, 4);
+    s.open(at);
+    write_request(&mut s, "Bigger");
+    // The evidence comes from the fork while the person writes.
+    send_from(&fake, Some("me/twoup"), "Load,900,300,ms");
+    s.receive(inbox::load_all(&fake.0));
+    s.hear(News::Inbox(i));
+    assert!(s.on_github(at).is_some() && s.composing && s.sel == at && s.note.text.to_string() == "Bigger");
+}
+
+#[test]
+fn evidence_that_stays_apart_hears_how_its_pull_request_ended() {
+    let pr = |state: &str, closed: &str, from: &str| json!({ "state": state, "closedAt": closed, "headRepository": { "nameWithOwner": from } });
+    let (late, early) = ("2099-01-01T00:00:00Z", "2016-01-01T00:00:00Z");
+    let none = Value::Null;
+    let cases = [
+        // Asked by its old name, GitHub answers with the new one.
+        ("renamed", json!({ "nameWithOwner": "new/twoup", "pullRequest": pr("MERGED", late, "x/y"), "parent": none }), Some(("new/twoup", State::Merged))),
+        ("open", json!({ "nameWithOwner": "new/twoup", "pullRequest": { "state": "OPEN", "closedAt": none }, "parent": none }), Some(("new/twoup", State::Open))),
+        ("fork", json!({ "nameWithOwner": "Me/twoup", "pullRequest": none, "parent": { "nameWithOwner": "acme/twoup", "pullRequest": pr("CLOSED", late, "me/twoup") } }), Some(("acme/twoup", State::Closed))),
+        // Made from another fork, or there are two it could be.
+        ("other-fork", json!({ "nameWithOwner": "me/twoup", "pullRequest": none, "parent": { "nameWithOwner": "acme/twoup", "pullRequest": pr("MERGED", late, "bob/twoup") } }), None),
+        ("both", json!({ "nameWithOwner": "me/twoup", "pullRequest": pr("MERGED", late, "me/twoup"), "parent": { "nameWithOwner": "acme/twoup", "pullRequest": pr("MERGED", late, "me/twoup") } }), None),
+        // It was over long before the evidence was sent.
+        ("before", json!({ "nameWithOwner": "new/twoup", "pullRequest": pr("MERGED", early, "x/y"), "parent": none }), None),
+        // It has another short name now, so it couldn't be found by the one it was sent with.
+        ("other-name", json!({ "nameWithOwner": "new/other", "pullRequest": pr("MERGED", late, "x/y"), "parent": none }), None),
+        ("gone", none, None),
+    ];
+    for (name, said, expected) in cases {
+        for upgraded in [false, true] {
+            let fake = Fake::new(&format!("ended-{name}-{upgraded}"));
+            send_from(&fake, Some("me/twoup"), "Load,900,300,ms");
+            if upgraded {
+                fs::create_dir_all(fake.0.join("github")).unwrap();
+                keep(&fake.0.join("github"), "inbox.json", &older(&from_me(&fake))).unwrap();
+            }
+            let mut left: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+            left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+            fake.set("inbox.json", &left.to_string());
+            fake.set("states.json", &json!({ "data": { "o0": said } }).to_string());
+            let mut s = opened(&fake);
+            look(&fake, &mut s);
+            let there = inbox::there(&inbox::folder(&fake.0, "twoup", 4)).map(|t| (t.repo, t.state));
+            assert_eq!(there, expected.map(|(r, s)| (r.to_owned(), s)), "{name} {upgraded}");
+            let over = expected.is_some_and(|(_, s)| s != State::Open);
+            assert_eq!(s.group(numbered(&s, 4)), Some(if over { Group::Waiting } else { Group::Decide }), "{name}");
+            let word = match expected { Some((_, State::Merged)) => "merged", Some((_, State::Closed)) => "closed", _ => "waiting" };
+            assert_eq!(crate::cli::reply(&["--repo", "twoup", "--pr", "4"].map(String::from), &fake.0).unwrap().1, word, "{name}");
+        }
+    }
+}
+
+/// Reads the list `times` in the same window, an hour apart. `between` runs after each, with how many there were.
+fn read_times(fake: &Fake, times: usize, between: impl Fn(usize)) {
+    let (look, looks) = channel();
+    let (bin, read) = (fake.0.join("gh"), std::cell::Cell::new(0));
+    watch_list(&fake.0.join("github"), || Some(Gh::at(bin.clone())), &looks, |news| {
+        if matches!(news, News::Inbox(_)) {
+            read.set(read.get() + 1);
+            between(read.get());
+            inbox::LATER.set(inbox::LATER.get() + 3600);
+            look.send(Look::Again).unwrap();
+        }
+        read.get() < times
+    });
+}
+
+#[test]
+fn evidence_that_stays_apart_asks_github_again_only_when_something_changed() {
+    let open = json!({ "state": "OPEN", "closedAt": null });
+    let theirs = json!({ "nameWithOwner": "SebastianV75/twoup", "pullRequest": { "state": "OPEN", "closedAt": null, "headRepository": { "nameWithOwner": "bob/twoup" } } });
+    let cases = [
+        // Sent with the old remote of a transferred repository: GitHub answers with the new name, which is in the list.
+        ("transferred", json!({ "nameWithOwner": "SebastianV75/twoup", "pullRequest": open, "parent": null })),
+        // From somebody else's fork, renamed, or not there at all: nothing certain comes back.
+        ("other-fork", json!({ "nameWithOwner": "old/twoup", "pullRequest": null, "parent": theirs })),
+        ("other-name", json!({ "nameWithOwner": "old/other", "pullRequest": open, "parent": null })),
+        ("gone", Value::Null),
+    ];
+    for (name, said) in cases {
+        let fake = Fake::new(&format!("apart-asks-{name}"));
+        send_from(&fake, Some("old/twoup"), "Load,900,300,ms");
+        fake.set("states.json", &json!({ "data": { "o0": said, "p0": { "pullRequest": { "state": "OPEN" } } } }).to_string());
+        read_times(&fake, 4, |_| {});
+        let asked = || fake.calls().iter().filter(|c| c.contains("query states")).count();
+        assert_eq!(asked(), 1, "{name}");
+        // Its pull request is over, and leaves the list.
+        let mut left: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+        left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        let over = json!({ "state": "MERGED", "closedAt": "2099-01-01T00:00:00Z" });
+        fake.set("states.json", &json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": over, "parent": null }, "p0": { "pullRequest": over } } }).to_string());
+        read_times(&fake, 4, |n| {
+            if n == 2 {
+                fake.set("inbox.json", &left.to_string());
+            }
+        });
+        let there = inbox::there(&inbox::folder(&fake.0, "twoup", 4)).map(|t| t.state);
+        assert_eq!(there, Some(State::Merged), "{name}");
+    }
+}
+
+#[test]
+fn evidence_under_an_old_name_asks_github_once_while_the_list_has_it_under_the_new_one() {
+    let here = include_str!("fixtures/github/inbox.json");
+    let says = |state: &str| {
+        let pr = json!({ "state": state, "closedAt": null });
+        json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": pr, "parent": null }, "p0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": pr } } }).to_string()
+    };
+    // Sent with the whole old name, or with the short one while the list still had the old name.
+    for (name, repo, listed_before) in [("whole", "old/twoup", false), ("short", "twoup", true)] {
+        let fake = Fake::new(&format!("apart-moved-{name}"));
+        fake.set("states.json", &says("OPEN"));
+        if listed_before {
+            fake.set("inbox.json", &here.replace("SebastianV75/twoup", "old/twoup"));
+        }
+        let args = ["--repo", repo, "--pr", "4", "--title", "From the agent", "--agent", "Ada", "--metric", "Load,900,300,ms"];
+        crate::cli::add_from(&args.map(String::from), &fake.0, Some("old/twoup"), &mut io::sink()).unwrap();
+        let asked = || fake.calls().iter().filter(|c| c.contains("query states")).count();
+        if listed_before {
+            read_times(&fake, 1, |_| {});
+            assert_eq!(asked(), 0, "{name}");
+            fake.set("inbox.json", here);
+        }
+        read_times(&fake, 6, |_| {});
+        assert_eq!(asked(), 1, "{name}");
+        // Its pull request is over, and leaves the list.
+        let mut left: Value = serde_json::from_str(here).unwrap();
+        left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        fake.set("states.json", &says("MERGED"));
+        read_times(&fake, 4, |n| {
+            if n == 2 {
+                fake.set("inbox.json", &left.to_string());
+            }
+        });
+        assert_eq!(inbox::over(&fake.0, repo, 4).map(|t| t.state), Some(State::Merged), "{name}");
+    }
+}
+
+#[test]
+fn evidence_sent_with_a_whole_name_github_cannot_find_is_asked_about_once() {
+    let none = |said: Value, kind: &str| json!({ "data": { "p0": said }, "errors": [{ "type": kind, "message": "Could not resolve", "path": ["p0", "pullRequest"] }] }).to_string();
+    let no_pull = json!({ "nameWithOwner": "bob/twoup", "pullRequest": null });
+    let cases = [
+        // A fork named by hand when the pull request is in the original, a repository that isn't there, and an error.
+        ("fork", "bob/twoup", none(no_pull.clone(), "NOT_FOUND"), 1),
+        ("gone", "gone/twoup", none(Value::Null, "NOT_FOUND"), 1),
+        ("broken", "bob/twoup", none(no_pull, "INTERNAL"), 6),
+    ];
+    for (name, repo, said, asks) in cases {
+        let fake = Fake::new(&format!("apart-whole-{name}"));
+        fake.set("states.json", &said);
+        let args = ["--repo", repo, "--pr", "4", "--title", "From the agent", "--agent", "Ada", "--metric", "Load,900,300,ms"];
+        crate::cli::add_from(&args.map(String::from), &fake.0, Some(repo), &mut io::sink()).unwrap();
+        let asked = || fake.calls().iter().filter(|c| c.contains("query states")).count();
+        read_times(&fake, 6, |_| {});
+        assert_eq!(asked(), asks, "{name}");
+        // It asks again once the list changes.
+        let mut other: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+        other["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        read_times(&fake, 2, |n| {
+            if n == 1 {
+                fake.set("inbox.json", &other.to_string());
+            }
+        });
+        assert!(asked() > asks, "{name}");
+    }
+}
+
+#[test]
+fn evidence_that_stays_apart_is_asked_about_again_after_github_could_not_answer() {
+    let over = json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": { "state": "MERGED", "closedAt": "2099-01-01T00:00:00Z" }, "parent": null } } });
+    let wrong = "Something went wrong while executing your query.";
+    let cases = [
+        ("limited", json!({ "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }] }), 2),
+        ("broken", json!({ "data": { "o0": null }, "errors": [{ "message": wrong, "path": ["o0"] }] }), 2),
+        ("part", json!({ "data": { "o0": { "nameWithOwner": "old/twoup", "pullRequest": null, "parent": null } }, "errors": [{ "message": wrong, "path": ["o0", "pullRequest"] }] }), 2),
+        ("nothing", json!({ "data": null, "errors": [{ "message": wrong }] }), 2),
+        // That it isn't there is an answer.
+        ("not-found", json!({ "data": { "o0": null }, "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository.", "path": ["o0"] }] }), 1),
+    ];
+    for (name, said, asks) in cases {
+        let fake = Fake::new(&format!("apart-error-{name}"));
+        send_from(&fake, Some("old/twoup"), "Load,900,300,ms");
+        let mut left: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+        left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        fake.set("inbox.json", &left.to_string());
+        fake.set("states.json", &said.to_string());
+        read_times(&fake, 8, |n| {
+            if n == 1 {
+                fake.set("states.json", &over.to_string());
+            }
+        });
+        assert_eq!(fake.calls().iter().filter(|c| c.contains("query states")).count(), asks, "{name}");
+        let there = inbox::there(&inbox::folder(&fake.0, "twoup", 4)).map(|t| t.state);
+        let word = crate::cli::reply(&["--repo", "twoup", "--pr", "4"].map(String::from), &fake.0).unwrap().1;
+        assert_eq!((there, word.as_str()), if asks == 2 { (Some(State::Merged), "merged") } else { (None, "waiting") }, "{name}");
+    }
+}
+
+#[test]
+fn a_pull_request_keeps_the_fork_it_came_from_after_that_is_deleted() {
+    let fake = Fake::new("fork-gone");
+    send_from(&fake, Some("me/twoup"), "Load,900,300,ms");
+    fake.set("inbox.json", &from_fork(Some("me/twoup")));
+    look(&fake, &mut opened(&fake));
+    fake.set("inbox.json", &from_fork(None));
+    look(&fake, &mut opened(&fake));
+    let mut s = opened(&fake);
+    look(&fake, &mut s);
+    assert!(s.story(row(&s, 4)).is_some());
+}
+
+#[test]
+fn a_short_name_that_comes_back_from_another_owner_leaves_the_row_it_had() {
+    for between in [true, false] {
+        let fake = Fake::new(&format!("comes-back-{between}"));
+        send_from(&fake, Some("SebastianV75/twoup"), "Load,900,300,ms");
+        let mut s = opened(&fake);
+        s.hear(News::Inbox(fake.inbox()));
+        assert!(s.story(row(&s, 4)).is_some());
+        fs::remove_dir_all(inbox::folder(&fake.0, "twoup", 4)).unwrap();
+        if between {
+            s.receive(inbox::load_all(&fake.0));
+        }
+        send_from(&fake, Some("acme/twoup"), "Load,8,3,ms");
+        s.receive(inbox::load_all(&fake.0));
+        assert_eq!((s.story(row(&s, 4)).is_none(), s.count(None)), (true, 4), "{between}");
+    }
 }
 
 #[test]
@@ -1427,7 +2001,7 @@ fn an_answer_goes_to_the_story_that_is_shown() {
     let mut now = inbox::load_all(&fake.0);
     s.receive(now.clone());
     s.receive(Vec::new());
-    now[0].repo = "twoup".into();
+    (now[0].repo, now[0].owner) = ("twoup".into(), Some("SebastianV75/twoup".into()));
     s.receive(now);
     let at = row(&s, 4);
     assert_eq!((s.stories.len(), s.story(at).unwrap().repo.as_str()), (2, "twoup"));
@@ -1436,7 +2010,8 @@ fn an_answer_goes_to_the_story_that_is_shown() {
     s.hear(News::Inbox(i));
     s.open(at);
     // The folder of that name is the one it writes to.
-    send(&fake, "twoup", "4");
+    fs::create_dir_all(inbox::folder(&fake.0, "twoup", 4)).unwrap();
+    s.story(at).unwrap().save(&fake.0).unwrap();
     s.merge();
     assert_eq!(s.problem, None);
     assert!(s.story(at).unwrap().decision(&fake.0).is_some());
@@ -1830,7 +2405,7 @@ fn a_gh_that_stops_reading_does_not_hold_up_the_rest() {
 
 /// Your PR 4, with evidence from an agent that was approved.
 fn approved_here(fake: &Fake) -> (App, Inbox, usize) {
-    crate::cli::add(&["--repo", "twoup", "--pr", "4", "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &fake.0).unwrap();
+    crate::cli::add_from(&["--repo", "twoup", "--pr", "4", "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &fake.0, Some("SebastianV75/twoup"), &mut io::sink()).unwrap();
     let mut s = fake.app();
     // A draft can't be merged, so yes is only about the evidence.
     let mut i = fake.inbox();
@@ -2807,7 +3382,7 @@ fn a_push_after_approving_somebody_elses_pr_clears_it_for_window_and_reply() {
     let idx = i.pulls.iter().position(|p| !p.mine).unwrap();
     let p = i.pulls[idx].clone();
     let short = p.repo.rsplit('/').next().unwrap();
-    crate::cli::add(&["--repo", short, "--pr", &p.number.to_string(), "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &fake.0).unwrap();
+    crate::cli::add_from(&["--repo", short, "--pr", &p.number.to_string(), "--title", "T", "--ask", "A", "--agent", "G", "--metric", "Load,2,1,ms"].map(String::from), &fake.0, Some(&p.repo), &mut io::sink()).unwrap();
     let d = Decision { revision: 1, verdict: Verdict::Approved, requests: Vec::new(), head: Some(p.head_sha.clone()), repo: None, merged: false, only: Vec::new() };
     inbox::answer(&inbox::folder(&fake.0, short, p.number), Some(&d)).unwrap();
     i.pulls[idx].head_sha = "abc1".into();

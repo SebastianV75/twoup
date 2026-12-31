@@ -276,6 +276,8 @@ cmd_clean() {
     done
   elif [[ -d "$EVIDENCE" ]]; then
     found=1
+    # A window left open would lose the files that say which processes it is.
+    [[ ! -d "$EVIDENCE/window" ]] || VERIFY_TASK="$TASK" "$ROOT/.claude/skills/verify-twoup/window.sh" close >/dev/null
     rm -rf -- "$EVIDENCE"
     printf 'removed: %s\n' "$EVIDENCE"
   fi

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 struct Home(PathBuf);
@@ -163,6 +163,8 @@ fn a_request_in_other_capitals_stops_add_with_a_short_name() {
     let asked = home.0.join("inbox/Acme_App-5");
     fs::create_dir_all(&home.0).unwrap();
     fs::write(home.0.join("page.html"), "<p>Pay</p>").unwrap();
+    git(&home.0, &["init", "-q"]);
+    git(&home.0, &["remote", "add", "origin", "https://github.com/acme/app.git"]);
     // While `add --repo app` captures, the window saves a request for `Acme/App`.
     let browser = format!(
         r#"#!/bin/sh
@@ -316,6 +318,8 @@ fn the_short_and_the_whole_name_are_one_story_in_its_checkout() {
     for (first, second, folder) in [("acme/app", "app", "acme_app-5"), ("app", "acme/app", "app-5"), ("Acme/App", "APP", "Acme_App-5")] {
         for remotes in [ACME, FORK, &[("origin", "git@github-work:acme/app.git")]] {
             let d = Desk::new("one", &[("co", remotes)]);
+            // A fork alone doesn't tell where its #5 is. GitHub does.
+            list(&d.0, 5, &[("acme/app", "me/app")]);
             // Nothing is there yet, so it is saved by the name the agent gave.
             let (code, said, _) = d.add("co", first);
             assert!(code == 0 && said.contains(&format!("Added {first} #5, revision 1.")), "{said}");
@@ -364,10 +368,12 @@ fn a_fork_is_the_repository_its_pull_requests_go_to() {
     assert_eq!(d.reply("fork", "app").1, "changes\nFor acme");
     // The same from the folder that did send it.
     let d = Desk::new("fork-sent", &[("fork", FORK)]);
+    list(&d.0, 5, &[("acme/app", "me/app")]);
     assert!(d.add("fork", "app").1.contains("Added app #5, revision 1."));
     assert!(d.add("fork", "me/app").1.contains("Added me/app #5, revision 1."));
     // A request without evidence stops the first one.
     let d = Desk::new("fork-asked", &[("fork", FORK)]);
+    list(&d.0, 5, &[("acme/app", "me/app")]);
     d.asked("acme_app-5", "acme/app", "Fix the checks");
     let (code, _, e) = d.add("fork", "app");
     assert!(code == 1 && e.contains("Fix the checks"), "{e}");
@@ -376,10 +382,51 @@ fn a_fork_is_the_repository_its_pull_requests_go_to() {
 }
 
 #[test]
+fn an_answer_saved_without_an_owner_is_still_read_in_a_fork() {
+    let both = [("acme/app", "acme/app"), ("me/app", "me/app")];
+    for evidence in [false, true] {
+        let d = Desk::new("fork-nobodys", &[("fork", FORK)]);
+        list(&d.0, 5, &both);
+        d.story("app-5", "app", "Whose?");
+        if evidence {
+            d.story("acme_app-5", "acme/app", "");
+            d.story("me_app-5", "me/app", "");
+        }
+        // By a whole name it isn't given as that one's, and what it says to run works.
+        for whole in ["acme/app", "me/app"] {
+            let (code, said, note) = d.reply("fork", whole);
+            assert!(code == 2 && said == "waiting", "{whole}: {said}{note}");
+            assert!(note.contains("note: app #5 has an unread request"), "{whole}: {note}");
+            d.untouched("app-5");
+        }
+        let note = d.reply("fork", "me/app").2;
+        let (code, said, e) = d.follow("fork", &note);
+        assert_eq!((code, said.as_str()), (0, "changes\nWhose?"), "{e}");
+        assert!(e.contains("nobody knows whether app #5 is of acme/app or of me/app"), "{e}");
+        let (_, said, _) = d.run("fork", &["reply", "--repo", "app", "--pr", "5", "--json"]);
+        assert!(said.contains(r#""repo":"app""#), "{said}");
+    }
+}
+
+#[test]
+fn what_add_says_to_run_in_a_fork_works_with_evidence_of_both() {
+    // A story an earlier version sent as the original's, beside one of the fork.
+    let d = Desk::new("fork-both", &[("fork", FORK)]);
+    d.story("app-5", "app", "");
+    d.owned("app-5", "acme/app");
+    d.story("me_app-5", "me/app", "");
+    list(&d.0, 5, &[("acme/app", "me/app")]);
+    let (code, said, e) = d.add("fork", "app");
+    assert!(code == 0 && said.contains("Added app #5, revision 2."), "{said}{e}");
+    assert_eq!(d.follow("fork", &said).1, "waiting");
+}
+
+#[test]
 fn a_repository_that_is_not_on_github_proves_nothing() {
     for url in ["/srv/git/app", "https://gitlab.com/acme/app.git", "https://github.acme.com/acme/app"] {
         let d = Desk::new("elsewhere", &[("co", &[("origin", url)])]);
-        assert!(d.add("co", "app").1.contains("Added app #5, revision 1."), "{url}");
+        assert!(d.add("co", "app").2.contains("Add its owner: --repo OWNER/app"), "{url}");
+        d.story("app-5", "app", "");
         d.story("acme_app-5", "acme/app", "For acme");
         let (code, said, note) = d.reply("co", "app");
         assert_eq!((code, said.as_str()), (2, "waiting"), "{url}");
@@ -540,8 +587,9 @@ fn without_proof_each_name_keeps_its_own_and_a_note_tells_of_the_other() {
     // The other way around.
     let d = Desk::new("unproven-short", &[("none", &[]), ("acme", ACME)]);
     d.story("beta_app-5", "beta/app", "For beta");
-    let (code, said, note) = d.add("none", "app");
-    assert!(code == 0 && said.contains("Added app #5, revision 1.") && note.contains("--repo beta/app"), "{said}{note}");
+    let (code, _, e) = d.add("none", "app");
+    assert!(code == 1 && e.contains("Add its owner: --repo OWNER/app"), "{e}");
+    assert!(!d.at("app-5").exists());
     d.untouched("beta_app-5");
     // Known to be acme's, it never gets what is of beta.
     let d = Desk::new("of-beta", &[("acme", ACME)]);
@@ -601,6 +649,8 @@ fn name_change_during_captures_aborts_without_losing_unread_request() {
     let inbox = home.0.join("inbox");
     fs::create_dir_all(&inbox).unwrap();
     fs::write(home.0.join("page.html"), "<p>Pay</p>").unwrap();
+    git(&home.0, &["init", "-q"]);
+    git(&home.0, &["remote", "add", "origin", "https://github.com/acme/app.git"]);
     // Seed `app-5` proven to be `acme/app` via `there.json`.
     let first = home.twoup(&["add", "--repo", "app", "--pr", "5", "--title", "First", "--metric", "Load,2,1,ms"]);
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
@@ -634,13 +684,15 @@ echo '{{"repo":"acme/app","pr":5,"title":"Other","ask":"","agent":"a","revision"
 }
 
 #[test]
-fn ambiguous_requests_during_captures_stop_short_name_add() {
+fn a_request_during_captures_stops_short_name_add_beside_one_of_another_owner() {
     let home = Home(std::env::temp_dir().join(format!("twoup-add-ambig-{}", std::process::id())));
     let a = home.0.join("inbox/acme_app-5");
     let b = home.0.join("inbox/other_app-5");
     fs::create_dir_all(&home.0).unwrap();
     fs::write(home.0.join("page.html"), "<p>Pay</p>").unwrap();
-    // While `add --repo app` captures without proof, two repos with the same short name get rev-0 requests.
+    git(&home.0, &["init", "-q"]);
+    git(&home.0, &["remote", "add", "origin", "https://github.com/other/app.git"]);
+    // While `add --repo app` captures, two repos with the same short name get rev-0 requests.
     let browser = format!(
         r#"#!/bin/sh
 for a; do case $a in --screenshot=*) cp '{}/assets/icon/twoup.png' "${{a#--screenshot=}}" ;; esac; done
@@ -659,8 +711,164 @@ echo '{{"revision":0,"verdict":"changes","requests":["B"],"repo":"other/app"}}' 
 
     let page = home.0.join("page.html");
     let added = home.twoup(&["add", "--repo", "app", "--pr", "5", "--title", "T", "--after", page.to_str().unwrap()]);
-    assert!(!added.status.success(), "ambiguous add must fail");
+    assert!(!added.status.success(), "add must refuse after seeing the unread request");
     let stderr = String::from_utf8_lossy(&added.stderr);
-    assert!(stderr.contains("acme/app") && stderr.contains("other/app"), "stderr: {stderr}");
+    assert!(stderr.contains("other/app #5 has a request you haven't read") && !stderr.contains("acme/app"), "stderr: {stderr}");
     assert!(!home.0.join("inbox/app-5").exists(), "temp short folder must be cleaned up");
+}
+
+/// Runs git in `at`.
+fn git(at: &Path, args: &[&str]) {
+    assert!(Command::new("git").arg("-C").arg(at).args(args).status().unwrap().success(), "{args:?}");
+}
+
+/// Keeps the list the window would have, with #`pr` of each of these made from the other repository named.
+fn list(home: &Home, pr: u32, pulls: &[(&str, &str)]) {
+    let pulls: Vec<String> = pulls
+        .iter()
+        .map(|(repo, from)| {
+            format!(
+                r#"{{"repo":"{repo}","from":"{from}","number":{pr},"head_sha":"abc","title":"T","body":"","author":"me","mine":true,"draft":false,"url":"https://github.com/{repo}/pull/{pr}","opened":0,"additions":0,"deletions":0,"files":0,"ci":"Pass","fits":"Yes","review":"None"}}"#
+            )
+        })
+        .collect();
+    let at = home.0.join("inbox/github");
+    fs::create_dir_all(&at).unwrap();
+    fs::write(at.join("inbox.json"), format!(r#"{{"login":"me","read":1,"pulls":[{}],"more":0,"refused":null,"forks":true}}"#, pulls.join(","))).unwrap();
+}
+
+fn stories(home: &Home) -> usize {
+    fs::read_dir(home.0.join("inbox")).unwrap().flatten().filter(|e| e.path().join("story.json").is_file()).count()
+}
+
+#[test]
+fn a_fork_with_its_original_asks_which_of_two_with_the_same_number() {
+    let home = Home(std::env::temp_dir().join(format!("twoup-add-which-{}", std::process::id())));
+    fs::create_dir_all(&home.0).unwrap();
+    git(&home.0, &["init", "-q"]);
+    git(&home.0, &["remote", "add", "origin", "https://github.com/me/app.git"]);
+    git(&home.0, &["remote", "add", "upstream", "https://github.com/acme/app.git"]);
+    list(&home, 4, &[("acme/app", "acme/app"), ("me/app", "me/app")]);
+    for repo in [&["--repo", "app"][..], &[]] {
+        let added = home.twoup(&[&["add", "--pr", "4", "--title", "T", "--metric", "Load,2,1,ms"], repo].concat());
+        let said = String::from_utf8_lossy(&added.stderr);
+        assert_eq!((added.status.code(), stories(&home)), (Some(1), 0), "it was saved without knowing whose it is: {}", String::from_utf8_lossy(&added.stdout));
+        assert!(said.contains("Say which with --repo acme/app or --repo me/app"), "{said}");
+    }
+    assert!(home.twoup(&["add", "--repo", "me/app", "--pr", "4", "--title", "T", "--metric", "Load,2,1,ms"]).status.success());
+}
+
+#[test]
+fn a_short_name_outside_its_checkout_asks_for_the_owner() {
+    let home = Home(std::env::temp_dir().join(format!("twoup-add-whose-{}", std::process::id())));
+    fs::create_dir_all(&home.0).unwrap();
+    list(&home, 5, &[("beta/app", "beta/app")]);
+    let refused = |what: &str| {
+        let added = home.twoup(&["add", "--repo", "app", "--pr", "5", "--title", "T", "--metric", "Load,2,1,ms"]);
+        let said = String::from_utf8_lossy(&added.stderr);
+        assert_eq!((added.status.code(), stories(&home)), (Some(1), 0), "{what}: it was saved without knowing whose it is: {}", String::from_utf8_lossy(&added.stdout));
+        assert!(said.contains("Add its owner: --repo OWNER/app"), "{what}: {said}");
+    };
+    refused("outside a checkout");
+    git(&home.0, &["init", "-q"]);
+    git(&home.0, &["remote", "add", "origin", "https://github.com/acme/other.git"]);
+    refused("in another repository");
+    git(&home.0, &["remote", "set-url", "origin", "https://github.com/beta/app.git"]);
+    let added = home.twoup(&["add", "--repo", "app", "--pr", "5", "--title", "T", "--metric", "Load,2,1,ms"]);
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+}
+
+const DOWN: Option<&str> = Some("error connecting to api.github.com");
+
+const ORIGINAL: &[(&str, &str)] = &[("origin", "https://github.com/acme/app.git"), ("mine", "https://github.com/me/app.git")];
+
+impl Desk {
+    /// Sends evidence for #5 with a GitHub CLI that has it open in each of `open`, by the name `repo` if one
+    /// is given. `fails` is what it says of the others instead of that they don't exist.
+    fn add_seeing(&self, from: &str, repo: Option<&str>, open: &[&str], fails: Option<&str>) -> (i32, String, String) {
+        let gh = self.0.0.join("gh");
+        let why = fails.unwrap_or("GraphQL: Could not resolve to a PullRequest with the number of 5. (repository.pullRequest)");
+        let cases: String = open
+            .iter()
+            .map(|r| format!("*--repo={r}) echo '{{\"number\":5,\"title\":\"T\",\"url\":\"https://github.com/{r}/pull/5\",\"state\":\"OPEN\"}}' ;;\n"))
+            .collect();
+        fs::write(&gh, format!("#!/bin/sh\ncase \"$*\" in\n{cases}*) echo '{why}' >&2; exit 1 ;;\nesac\n")).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut args = vec!["add", "--pr", "5", "--title", "New", "--metric", "Load,2,1,ms"];
+        args.extend(repo.map(|r| ["--repo", r]).iter().flatten());
+        let o = self.command(from, &args).env("TWOUP_GH", &gh).output().unwrap();
+        let text = |v| String::from_utf8(v).unwrap().trim_end().to_owned();
+        (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
+    }
+}
+
+/// It asked which of the two, and saved nothing.
+fn asked_which(d: &Desk, (code, said, e): (i32, String, String)) {
+    assert!(code == 1 && e.contains("--repo acme/app") && e.contains("--repo me/app"), "{code}: {said}{e}");
+    assert_eq!(stories(&d.0), 0, "{e}");
+}
+
+#[test]
+fn a_fork_with_its_own_number_that_is_not_listed_yet_asks_which() {
+    let d = Desk::new("fork-unlisted", &[("co", FORK)]);
+    list(&d.0, 5, &[("acme/app", "me/app")]);
+    for repo in [Some("app"), None] {
+        asked_which(&d, d.add_seeing("co", repo, &["acme/app", "me/app"], None));
+        // Nor when it can't be told whether the fork has one.
+        asked_which(&d, d.add_seeing("co", repo, &[], DOWN));
+    }
+    let (code, said, e) = d.add_seeing("co", Some("me/app"), &["acme/app", "me/app"], None);
+    assert!(code == 0 && said.contains("Added me/app #5"), "{said}{e}");
+    // Without one of its own, the short name is the original's.
+    let d = Desk::new("fork-has-none", &[("co", FORK)]);
+    list(&d.0, 5, &[("acme/app", "me/app")]);
+    let (code, said, e) = d.add_seeing("co", Some("app"), &["acme/app"], None);
+    assert!(code == 0 && said.contains("Added app #5"), "{said}{e}");
+}
+
+#[test]
+fn a_fork_with_nothing_listed_asks_which_of_two_github_has() {
+    let d = Desk::new("fork-none-listed", &[("co", FORK)]);
+    list(&d.0, 5, &[]);
+    for repo in [Some("app"), None] {
+        asked_which(&d, d.add_seeing("co", repo, &["acme/app", "me/app"], None));
+        asked_which(&d, d.add_seeing("co", repo, &[], DOWN));
+    }
+    for (n, open) in [&["acme/app"], &["me/app"]].into_iter().enumerate() {
+        let d = Desk::new(&format!("fork-one-open-{n}"), &[("co", FORK)]);
+        list(&d.0, 5, &[]);
+        let (code, said, e) = d.add_seeing("co", Some("app"), open, None);
+        assert!(code == 0 && said.contains("Added app #5"), "{open:?}: {said}{e}");
+    }
+}
+
+#[test]
+fn a_fork_in_another_remote_than_origin_is_not_taken_for_the_original() {
+    let d = Desk::new("mine", &[("co", ORIGINAL)]);
+    for pulls in [&[("acme/app", "acme/app"), ("me/app", "me/app")][..], &[("me/app", "me/app")]] {
+        list(&d.0, 5, pulls);
+        asked_which(&d, d.add("co", "app"));
+    }
+    // Also before the list has the fork's.
+    list(&d.0, 5, &[("acme/app", "acme/app")]);
+    asked_which(&d, d.add_seeing("co", Some("app"), &["acme/app", "me/app"], None));
+    asked_which(&d, d.add_seeing("co", None, &["me/app"], None));
+    asked_which(&d, d.add_seeing("co", Some("app"), &[], DOWN));
+    let (code, said, e) = d.add("co", "me/app");
+    assert!(code == 0 && said.contains("Added me/app #5"), "{said}{e}");
+    // A remote of someone who has no #5 changes nothing.
+    let d = Desk::new("mine-has-none", &[("co", ORIGINAL)]);
+    list(&d.0, 5, &[("acme/app", "acme/app")]);
+    let (code, said, e) = d.add_seeing("co", Some("app"), &["acme/app"], None);
+    assert!(code == 0 && said.contains("Added app #5"), "{said}{e}");
+}
+
+#[test]
+fn a_github_cli_that_is_not_signed_in_leaves_the_list_to_go_by() {
+    for (n, why) in ["To get started with GitHub CLI, please run:  gh auth login", "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable."].into_iter().enumerate() {
+        let d = Desk::new(&format!("signed-out-{n}"), &[("co", FORK)]);
+        list(&d.0, 5, &[("acme/app", "me/app")]);
+        let (code, said, e) = d.add_seeing("co", Some("app"), &[], Some(why));
+        assert!(code == 0 && said.contains("Added app #5"), "{said}{e}");
+    }
 }

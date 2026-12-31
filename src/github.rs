@@ -57,6 +57,7 @@ macro_rules! fields {
       number title bodyText url isDraft createdAt updatedAt headRefOid baseRefName additions deletions changedFiles mergeable reviewDecision
       author { login }
       repository { nameWithOwner }
+      headRepository { nameWithOwner }
       baseRef { target { oid } }
       commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }"
     };
@@ -210,6 +211,10 @@ pub enum Review {
 pub struct Pull {
     /// `owner/name`.
     pub repo: String,
+    /// The repository its commits are in, which is another one when it comes from a fork. Nothing if
+    /// GitHub didn't say: that one was deleted, or the list was kept by an earlier version.
+    #[serde(default)]
+    pub from: Option<String>,
     pub number: u32,
     /// The commit all of this is about.
     pub head_sha: String,
@@ -247,10 +252,23 @@ impl Pull {
         (self.number, &self.repo) == (o.number, &o.repo)
     }
 
-    /// Whether an agent's story is about this one. Agents may leave the owner out.
-    pub fn named(&self, repo: &str, number: u32) -> bool {
-        let short = self.repo.rsplit('/').next().unwrap_or_default();
-        self.number == number && (repo.eq_ignore_ascii_case(&self.repo) || repo.eq_ignore_ascii_case(short))
+    /// Whether an agent's story is about this one. Agents may leave the owner out, and then `owner` is the
+    /// whole name of the repository the story was sent from. It has to be the repository of this one or the
+    /// fork it comes from: any other is only called the same, and so may be one that nobody knows whose it is.
+    pub fn named(&self, repo: &str, owner: Option<&str>, number: u32) -> bool {
+        let is = |whole: &str| owner.is_some_and(|o| o.eq_ignore_ascii_case(whole));
+        self.number == number && (repo.eq_ignore_ascii_case(&self.repo) || self.called(repo) && (is(&self.repo) || self.from.as_deref().is_some_and(is)))
+    }
+
+    /// Whether it can't be told if a story is about this one, by a list that doesn't say which fork each
+    /// comes from: only the name and the number are the same.
+    pub fn unsure(&self, repo: &str, owner: Option<&str>, number: u32) -> bool {
+        owner.is_some() && self.number == number && self.called(repo) && !self.named(repo, owner, number)
+    }
+
+    /// Whether `repo` is its repository without the owner.
+    pub fn called(&self, repo: &str) -> bool {
+        self.repo.rsplit('/').next().is_some_and(|short| repo.eq_ignore_ascii_case(short))
     }
 
     /// Everything GitHub knows about says it can be merged.
@@ -329,6 +347,9 @@ pub struct Inbox {
     pub more: u32,
     /// What GitHub refused to list, in its words.
     pub refused: Option<String>,
+    /// Whether it was asked which fork each comes from. Not in a list kept by an earlier version.
+    #[serde(default)]
+    pub forks: bool,
 }
 
 pub struct Check {
@@ -586,18 +607,37 @@ impl Gh {
         Ok((listed(&a.body)?, a.until))
     }
 
-    /// What each of these is now, by repository and number, and until when to leave GitHub alone. Nothing
-    /// for one it doesn't tell about.
-    fn states(&self, of: &[(String, u32)]) -> Result<(Vec<Option<State>>, Option<u64>), Trouble> {
+    /// Where each of these is and what it is now, and until when to leave GitHub alone. Nothing for one it
+    /// doesn't tell about, and with each whether GitHub did answer about it, or an error got in the way.
+    fn states(&self, of: &[Sought]) -> Result<(Vec<Told>, Option<u64>), Trouble> {
         let mut query = "query states {".to_owned();
-        for (i, (repo, number)) in of.iter().enumerate() {
+        for (i, Sought { repo, number, sent }) in of.iter().enumerate() {
             // The names go into the query, so nothing else may.
             let (owner, name) = repo.split_once('/').filter(|_| own_name(repo)).ok_or_else(odd_name)?;
-            query += &format!(" p{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ pullRequest(number: {number}) {{ state }} }}");
+            query += &match sent {
+                None => format!(" p{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ nameWithOwner pullRequest(number: {number}) {{ state }} }}"),
+                Some(_) => format!(" o{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ nameWithOwner pullRequest(number: {number}) {{ state closedAt }} parent {{ nameWithOwner pullRequest(number: {number}) {{ state closedAt headRepository {{ nameWithOwner }} }} }} }}"),
+            };
         }
         let a = self.api(&["graphql", "--raw-field", &format!("query={query} }}")])?;
         let v: Value = serde_json::from_str(&a.body).map_err(|_| Trouble::Other("the answer could not be read".into()))?;
-        Ok(((0..of.len()).map(|i| state(&v["data"][format!("p{i}")]["pullRequest"])).collect(), a.until))
+        // It can also say no with 200, next to what it did answer.
+        let errors = v["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if let Some(e) = errors.iter().find(|e| matches!(e["type"].as_str(), Some("RATE_LIMITED" | "RATE_LIMIT"))) {
+            return Err(left_out(e, "GitHub did not answer"));
+        }
+        let is = |(i, s): (usize, &Sought)| {
+            let alias = format!("{}{i}", if s.sent.is_some() { 'o' } else { 'p' });
+            let said = &v["data"][&alias];
+            // That something isn't there is an answer. An error that names no item is about all of them.
+            let sure = v["data"].is_object() && errors.iter().all(|e| e["type"] == "NOT_FOUND" || e["path"][0].as_str().is_some_and(|at| at != alias));
+            let is = match s.sent {
+                None => state(&said["pullRequest"]).map(|state| (s.repo.clone(), state)),
+                Some(sent) => sent_from(said, sent),
+            };
+            Told { is, sure, name: said["nameWithOwner"].as_str().map(str::to_owned) }
+        };
+        Ok((of.iter().enumerate().map(is).collect(), a.until))
     }
 
     /// Asks `query` about a pull request, and until when to leave GitHub alone.
@@ -744,7 +784,7 @@ fn listed(body: &str) -> Result<Inbox, Trouble> {
     };
     // Files that didn't come leave no pull request out, and each one says so itself.
     let error = v["errors"].as_array().into_iter().flatten().find(|e| !e["path"].as_array().is_some_and(|p| p.iter().any(|at| at == "files")));
-    let mut i = Inbox { login: login.into(), read: now(), refused: error.map(|e| short(e["message"].as_str().unwrap_or("something was left out"), 120)), ..Inbox::default() };
+    let mut i = Inbox { login: login.into(), read: now(), refused: error.map(|e| short(e["message"].as_str().unwrap_or("something was left out"), 120)), forks: true, ..Inbox::default() };
     for part in ["mine", "asked"] {
         let Some(nodes) = v["data"][part]["nodes"].as_array() else {
             // Taking this for an empty list would make every PR in it disappear.
@@ -870,6 +910,41 @@ fn state(p: &Value) -> Option<State> {
     }
 }
 
+/// What GitHub said about one of them.
+struct Told {
+    is: Option<(String, State)>,
+    /// It did answer about it: no error got in the way.
+    sure: bool,
+    /// What the repository that was asked about is called now.
+    name: Option<String>,
+}
+
+/// A pull request to ask about.
+struct Sought {
+    repo: String,
+    number: u32,
+    /// Only the repository its evidence was sent from is known, and this is when. See [`sent_from`].
+    sent: Option<u64>,
+}
+
+/// The pull request that evidence sent from the repository `v` at `sent` is about, if that is certain.
+/// GitHub answers with the name a repository has now, also when asked by an older one.
+fn sent_from(v: &Value, sent: u64) -> Option<(String, State)> {
+    let (here, parent) = (v["nameWithOwner"].as_str()?, &v["parent"]);
+    let whole = |of: &Value| of["nameWithOwner"].as_str().map(str::to_owned);
+    let (own, theirs) = (&v["pullRequest"], &parent["pullRequest"]);
+    let from_here = theirs["headRepository"]["nameWithOwner"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(here));
+    let (repo, p) = match (own.is_object(), theirs.is_object()) {
+        (true, false) => (here.to_owned(), own),
+        // One of a fork goes to the original, unless the fork has another one with that number.
+        (false, true) if from_here => (whole(parent)?, theirs),
+        _ => return None,
+    };
+    let state = state(p)?;
+    // One that was over by then is only called the same: evidence is sent about an open one.
+    (state == State::Open || p["closedAt"].as_str().and_then(seconds)? >= sent).then_some((repo, state))
+}
+
 fn warnings(p: &Value) -> Option<Vec<Warning>> {
     let reviews = p["said"]["nodes"].as_array()?;
     let mut all: Vec<&Value> = p["comments"]["nodes"].as_array()?.iter().chain(reviews).collect();
@@ -895,6 +970,7 @@ fn pull(v: &Value, login: &str) -> Option<Pull> {
     let author = v["author"]["login"].as_str().unwrap_or("ghost");
     Some(Pull {
         repo: v["repository"]["nameWithOwner"].as_str()?.into(),
+        from: v["headRepository"]["nameWithOwner"].as_str().map(str::to_owned),
         number: v["number"].as_u64()?.try_into().ok()?,
         head_sha: v["headRefOid"].as_str()?.into(),
         base_sha: v["baseRef"]["target"]["oid"].as_str().unwrap_or_default().into(),
@@ -1475,32 +1551,51 @@ pub fn kept(root: &Path, n: usize) -> Vec<News> {
 }
 
 /// What the list said last about a pull request, or nothing if it isn't there. An error if it
-/// can't be told, because there is no list, it isn't whole, or two repositories share that short name.
-pub fn known(root: &Path, repo: &str, number: u32) -> Result<Option<Pull>, ()> {
+/// can't be told, because there is no list, it isn't whole, or another repository has that short name.
+/// `owner` is the one of [`Pull::named`].
+pub fn known(root: &Path, repo: &str, owner: Option<&str>, number: u32) -> Result<Option<Pull>, ()> {
     let i: Inbox = read(&root.join("github/inbox.json")).ok_or(())?;
-    let mut found = i.pulls.into_iter().filter(|p| p.named(repo, number));
+    let other = i.pulls.iter().any(|p| p.number == number && p.called(repo));
+    let mut found = i.pulls.into_iter().filter(|p| p.named(repo, owner, number));
     match (found.next(), found.next()) {
         (Some(p), None) => Ok(Some(p)),
         (Some(_), Some(_)) => Err(()),
+        // An answer may have been given while that one was taken for it.
+        (None, _) if other => Err(()),
         (None, _) if i.more == 0 && i.refused.is_none() => Ok(None),
         (None, _) => Err(()),
     }
 }
 
-/// What the list said last about a pull request: the commit it is at, or nothing if it isn't there.
-/// An error if it can't be told, because there is no list or it isn't whole.
-pub fn head(root: &Path, repo: &str, number: u32) -> Result<Option<String>, ()> {
-    known(root, repo, number).map(|p| p.map(|p| p.head_sha))
+/// The pull requests the list has with that number.
+pub fn numbered(root: &Path, number: u32) -> Vec<Pull> {
+    let pulls = read::<Inbox>(&root.join("github/inbox.json")).map(|i| i.pulls).unwrap_or_default();
+    pulls.into_iter().filter(|p| p.number == number).collect()
 }
 
-/// A request that GitHub can tell is done, and whose it is.
-type Asked = (String, u32, Decision);
+/// The pull request that may be the one of a story, until a list says which fork each comes from.
+pub fn unsure(root: &Path, repo: &str, owner: Option<&str>, number: u32) -> Option<Pull> {
+    let i: Inbox = read(&root.join("github/inbox.json")).filter(|i: &Inbox| !i.forks)?;
+    if i.pulls.iter().any(|p| p.named(repo, owner, number)) {
+        return None;
+    }
+    i.pulls.into_iter().find(|p| p.unsure(repo, owner, number))
+}
+
+/// What the list said last about a pull request: the commit it is at, or nothing if it isn't there.
+/// An error if it can't be told, because there is no list or it isn't whole.
+pub fn head(root: &Path, repo: &str, owner: Option<&str>, number: u32) -> Result<Option<String>, ()> {
+    known(root, repo, owner, number).map(|p| p.map(|p| p.head_sha))
+}
+
+/// A request that GitHub can tell is done, and whose it is, as in [`Pull::named`].
+type Asked = (String, Option<String>, u32, Decision);
 
 /// The requests there are now that GitHub can tell are done.
 fn asked(root: &Path) -> Vec<Asked> {
     let all = inbox::everything(root);
-    let stories = all.stories.into_iter().filter_map(|(s, d)| Some((s.repo, s.pr, d?)));
-    let bare = all.asked.into_iter().filter_map(|(pr, d)| Some((d.repo.clone()?, pr, d)));
+    let stories = all.stories.into_iter().filter_map(|(s, d)| Some((s.repo, s.owner, s.pr, d?)));
+    let bare = all.asked.into_iter().filter_map(|(pr, d)| Some((d.repo.clone()?, None, pr, d)));
     stories.chain(bare).filter(|(.., d)| !d.only.is_empty()).collect()
 }
 
@@ -1508,8 +1603,8 @@ fn asked(root: &Path) -> Vec<Asked> {
 /// list can't say that something asked later is done. One that can't be taken back still counts, for
 /// the window and for the agent, until the next list.
 fn take_solved(root: &Path, before: &[Asked], i: &Inbox) {
-    for (repo, pr, d) in before {
-        let mut found = i.pulls.iter().filter(|p| p.named(repo, *pr));
+    for (repo, owner, pr, d) in before {
+        let mut found = i.pulls.iter().filter(|p| p.named(repo, owner.as_deref(), *pr));
         // Two could be meant when the owner was left out.
         if found.next().is_some_and(|g| d.solved(g)) && found.next().is_none() {
             let _ = inbox::retire(&inbox::folder(root, repo, *pr), d);
@@ -1570,6 +1665,7 @@ impl Pace {
 pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look>, tell: impl Fn(News) -> bool) {
     let mut last: Option<Inbox> = read(&dir.join("inbox.json"));
     let mut pace = Pace::default();
+    let mut heard = Heard::default();
     let running = |i: &Inbox| i.pulls.iter().any(|p| p.ci == Ci::Running);
     if let Some(i) = &last {
         // Opening the window again right away asks nothing.
@@ -1609,18 +1705,22 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
                 settle(&mut i, last.as_ref());
                 let same = last.as_ref().is_some_and(|l| (&l.pulls, &l.login) == (&i.pulls, &i.login));
                 pace.quiet = if same { pace.quiet + 1 } else { 0 };
+                if !same {
+                    heard = Heard::default();
+                }
                 (pace.running, pace.until) = (running(&i), until);
                 if last.as_ref().is_some_and(|l| l.login != i.login) {
                     // Another account may not be allowed to read what this one was.
                     forget(dir, &Inbox::default());
                 }
+                // Before the list is kept: a request that waits for it needs to know if what isn't in it is open.
+                if let (None, Some(gh), Some(root)) = (until, gh(), dir.parent()) {
+                    pace.until = follow(root, &gh, &i, last.as_ref(), &mut heard);
+                }
                 if private(dir).is_ok() {
                     let _ = keep(dir, "inbox.json", &i);
                 }
                 forget(dir, &i);
-                if let (None, Some(gh), Some(root)) = (until, gh(), dir.parent()) {
-                    pace.until = follow(root, &gh, &i, last.as_ref());
-                }
                 last = Some(i.clone());
                 News::Inbox(i)
             }
@@ -1641,19 +1741,33 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
     }
 }
 
+/// What [`follow`] heard from GitHub that spares asking again while the list stays the same.
+#[derive(Default)]
+struct Heard {
+    /// What it had nothing certain to say about, by the repository asked about, the number and, if only
+    /// that is known, when the evidence was sent.
+    nothing: HashSet<(String, u32, Option<u64>)>,
+    /// Open pull requests asked about by a name their repository no longer has, and the name it has now.
+    moved: HashMap<(String, u32), String>,
+}
+
 /// Finds out what became of the PRs in the inbox that still wait and aren't in the list. Not being
 /// there says little: it may only be that nobody asks for your review anymore. Returns until when to
 /// leave GitHub alone. What can't be read now is asked for again with the next list.
-fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> {
+fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>, heard: &mut Heard) -> Option<u64> {
     const AT_ONCE: usize = 50;
     let all = inbox::everything(root);
-    let stories = all.stories.iter().filter(|(_, d)| d.as_ref().is_none_or(|d| d.verdict == Verdict::Changes)).map(|(s, _)| (s.repo.as_str(), s.pr));
-    let asked = all.asked.iter().filter(|(_, d)| d.verdict == Verdict::Changes).filter_map(|(pr, d)| Some((d.repo.as_deref()?, *pr)));
+    let stories = all.stories.iter().filter(|(_, d)| d.as_ref().is_none_or(|d| d.verdict == Verdict::Changes)).map(|(s, _)| (s.repo.as_str(), s.owner.as_deref().map(|o| (o, s.added)), s.pr));
+    let asked = all.asked.iter().filter(|(_, d)| d.verdict == Verdict::Changes).filter_map(|(pr, d)| Some((d.repo.as_deref()?, None, *pr)));
     let mut todo = Vec::new();
-    for (repo, pr) in stories.chain(asked) {
+    for (repo, sent, pr) in stories.chain(asked) {
+        let owner = sent.map(|(o, _)| o);
         let dir = inbox::folder(root, repo, pr);
         let was = inbox::there(&dir).filter(|t| crate::wake::same_repo(&t.repo, repo));
-        if i.pulls.iter().any(|p| p.named(repo, pr)) {
+        // Evidence that stays apart, after a transfer for one, has its pull request in the list under the
+        // name GitHub gave for it.
+        let there_listed = |p: &Pull| was.as_ref().is_some_and(|t| p.number == pr && p.repo.eq_ignore_ascii_case(&t.repo));
+        if i.pulls.iter().any(|p| p.named(repo, owner, pr) || there_listed(p)) {
             if let Some(t) = was.filter(|t| t.state != State::Open) {
                 // Opened again.
                 let _ = inbox::keep_there(&dir, &There { state: State::Open, since: now(), ..t });
@@ -1664,27 +1778,47 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> 
             continue;
         }
         let known = || {
-            let mut found = last?.pulls.iter().filter(|p| p.named(repo, pr));
+            let mut found = last?.pulls.iter().filter(|p| p.named(repo, owner, pr));
             let p = found.next().filter(|_| found.next().is_none())?;
             // The next list won't know its whole name anymore.
             let _ = inbox::keep_there(&dir, &There { repo: p.repo.clone(), state: State::Open, since: now() });
             Some(p.repo.clone())
         };
         let whole = was.as_ref().map(|t| t.repo.clone()).or_else(|| own_name(repo).then(|| repo.to_owned())).or_else(known);
-        if let Some(whole) = whole.filter(|r| own_name(r)) {
-            todo.push((dir, was.map(|t| t.state), (whole, pr)));
+        let sought = match (whole, sent) {
+            (Some(repo), _) => Some(Sought { repo, number: pr, sent: None }),
+            (None, Some((owner, at))) => Some(Sought { repo: owner.to_owned(), number: pr, sent: Some(at) }),
+            _ => None,
+        };
+        // The list has it, under the name its repository has now.
+        let listed = |to: &String| i.pulls.iter().any(|p| p.number == pr && p.repo.eq_ignore_ascii_case(to));
+        let new = |s: &Sought| !heard.nothing.contains(&(s.repo.clone(), s.number, s.sent)) && (s.sent.is_some() || !heard.moved.get(&(s.repo.clone(), s.number)).is_some_and(listed));
+        if let Some(sought) = sought.filter(|s| own_name(&s.repo) && new(s)) {
+            todo.push((dir, repo, was.map(|t| t.state), sought));
         }
     }
-    for some in todo.chunks(AT_ONCE) {
-        let of: Vec<_> = some.iter().map(|t| t.2.clone()).collect();
+    while !todo.is_empty() {
+        let some: Vec<_> = todo.drain(..todo.len().min(AT_ONCE)).collect();
+        let (places, of): (Vec<_>, Vec<_>) = some.into_iter().map(|(dir, repo, was, s)| ((dir, repo, was), s)).unzip();
         let (states, until) = match gh.states(&of) {
             Ok(v) => v,
             Err(Trouble::Limited(u)) => return Some(u),
             Err(_) => return None,
         };
-        for ((dir, was, (repo, _)), state) in some.iter().zip(states) {
-            if let Some(state) = state.filter(|s| *s != was.unwrap_or(State::Open)) {
-                let _ = inbox::keep_there(dir, &There { repo: repo.clone(), state, since: now() });
+        for (((dir, name, was), s), told) in places.iter().zip(&of).zip(states) {
+            // The first time, where it is is news too. Under another name it couldn't be found again.
+            if s.sent.is_none()
+                && let Some(to) = told.name.filter(|_| matches!(told.is, Some((_, State::Open))))
+            {
+                heard.moved.insert((s.repo.clone(), s.number), to);
+            }
+            // A state that says nothing new is different: asking again is how its end is heard of.
+            let nothing = told.sure && (s.sent.is_some() || told.is.is_none());
+            let news = told.is.filter(|(repo, state)| if s.sent.is_some() { crate::wake::same_repo(repo, name) } else { *state != was.unwrap_or(State::Open) });
+            if let Some((repo, state)) = news {
+                let _ = inbox::keep_there(dir, &There { repo, state, since: now() });
+            } else if nothing {
+                heard.nothing.insert((s.repo.clone(), s.number, s.sent));
             }
         }
         if until.is_some() {
@@ -1695,8 +1829,12 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> 
 }
 
 /// After each push GitHub takes a while to say whether it can be merged, and it asks itself again
-/// now and then. What it said about the same two commits stands until then.
+/// now and then. What it said about the same two commits stands until then. It also forgets the fork a
+/// pull request comes from once that is deleted, and it can't come from another one.
 fn settle(i: &mut Inbox, last: Option<&Inbox>) {
+    for p in i.pulls.iter_mut().filter(|p| p.from.is_none()) {
+        p.from = last.and_then(|l| l.pulls.iter().find(|o| o.same(p))?.from.clone());
+    }
     for p in i.pulls.iter_mut().filter(|p| p.fits == Fits::Unknown) {
         if let Some(old) = last.and_then(|l| l.pulls.iter().find(|o| o.same(p) && (&o.head_sha, &o.base_sha) == (&p.head_sha, &p.base_sha))) {
             p.fits = old.fits;

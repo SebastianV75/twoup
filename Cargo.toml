@@ -1,6 +1,6 @@
 [package]
 name = "twoup"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A native review inbox for pull requests written by coding agents"
 license = "MIT"

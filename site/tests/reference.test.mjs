@@ -22,7 +22,7 @@ test("the reference page shows every component, in light and dark", async () => 
       const links = await page.locator("#twoup #install a[href*='/releases/']").evaluateAll((all) => all.map((a) => a.href));
       assert.deepEqual(
         links.map((href) => href.split("/releases/download/")[1]),
-        ["v0.2.0/twoup-0.2.0-linux-x86_64.tar.gz", "v0.2.0/twoup-0.2.0-macos-universal.dmg"],
+        ["v0.3.0/twoup-0.3.0-linux-x86_64.tar.gz", "v0.3.0/twoup-0.3.0-macos-universal.dmg"],
       );
       assert.equal(await page.locator("#twoup #install h2").innerText(), "Install");
       // The same form is there more than once, so its id is too.

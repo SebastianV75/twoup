@@ -47,7 +47,13 @@ case "$*" in
   printf '%s %s\n' "$(printf '%s' "$*" | sed 's/.*--method \([A-Z]*\) \([^ ]*\).*/\1 \2/')" "$body" >>"$dir/sent"
   # Two at the same time would both be in here.
   mkdir "$dir/writing" 2>/dev/null || touch "$dir/overlap"
-  sleep "$(cat "$dir/slow" 2>/dev/null || echo 0)"
+  # `slow` holds the answer back for a while, or says `gate` to wait until the test writes `go`.
+  slow=$(cat "$dir/slow" 2>/dev/null || echo 0)
+  if [ "$slow" = gate ]; then
+    while [ -d "$dir" ] && [ ! -f "$dir/go" ]; do sleep 0.05; done
+  else
+    sleep "$slow"
+  fi
   rmdir "$dir/writing"
   case $how in
   "" | cut | gone)

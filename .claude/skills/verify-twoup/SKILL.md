@@ -26,6 +26,9 @@ scripts/verify.sh clean --dry-run   # what clean would remove, and what other ta
 scripts/verify.sh clean             # remove this task's evidence, once you no longer need it
 ```
 
+For keys in the real window, `.claude/skills/verify-twoup/window.sh --help`; see
+[`features/desktop-app.md`](features/desktop-app.md#keys-in-the-real-window).
+
 `cli` is a smoke test. The Rust tests drive the window without a display. While you work, run the ones
 for what you changed. On a pull request, a green `CI result` on the last commit counts as all of them;
 without one, run them all:
@@ -42,7 +45,11 @@ touch src/main.rs tests/*.rs && cargo test --locked --no-fail-fast
   others if they fit. Don't wrap it in `timeout` or `flock`. `verify.sh` already uses it: run that as it is.
 - Without `heavy`, build with `-j4`, one heavy build of Twoup at a time, where `flock` exists:
   `flock ~/.cache/agent-scratch/heavy-build-twoup.lock -c 'cargo test --locked --no-fail-fast -j4'`.
-- Two checkouts can build at the same time if each has its own `CARGO_TARGET_DIR`.
+- Give each checkout its own `CARGO_TARGET_DIR`, for example
+  `export CARGO_TARGET_DIR=~/.cache/agent-scratch/twoup-target-$(basename "$PWD")`, and keep it for
+  every build and for the window you run. A target folder shared between checkouts can leave the
+  binary of the one built before in place, with no warning. Two checkouts can build at the same time
+  only when each has its own.
 - Don't assume `target/debug/twoup`. With `build.target-dir` or `CARGO_TARGET_DIR` set, it is
   elsewhere, and a folder shared between checkouts holds whichever was built last. The `touch`
   makes cargo rebuild this checkout's program and tests, and `verify.sh cli` keeps its own copy of the binary in the

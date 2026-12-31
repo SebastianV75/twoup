@@ -36,7 +36,8 @@ add
   --size WIDTHxHEIGHT         Window size for HTML and addresses; 1280x800 if left out
   --repo OWNER/NAME --pr NUMBER --title TEXT
                               Which PR; --pr also takes its address. Left out, they come from the
-                              branch you are on, with gh.
+                              branch you are on, with gh. NAME without its OWNER only works in a
+                              checkout of it on GitHub.
   --agent NAME                Who made the PR; most agents are recognized
   --json                      Print the result as JSON
 
@@ -116,8 +117,8 @@ pub fn run(args: &[String]) -> Option<i32> {
     let asks = wants_help(rest);
     let done = match first.as_str() {
         word @ ("add" | "reply" | "setup") if asks => Ok((0, help(Some(word)))),
-        "add" => add_from(rest, &inbox::root(), here::owner(Path::new(".")).as_deref(), &mut io::stderr()).map(|s| (0, s)),
-        "reply" => return Some(hand_over_from(rest, &inbox::root(), here::owner(Path::new(".")).as_deref(), &mut io::stdout().lock(), &mut io::stderr()).unwrap_or_else(failed)),
+        "add" => add_here(rest, &inbox::root(), Path::new("."), &mut io::stderr()).map(|s| (0, s)),
+        "reply" => return Some(reply_here(rest, &inbox::root(), Path::new("."), &mut io::stdout().lock(), &mut io::stderr()).unwrap_or_else(failed)),
         "setup" => env::current_dir().map_err(|e| format!("can't tell which folder this is: {e}")).and_then(|at| setup::run(rest, &at, &mut ask)),
         "guide" => Ok((0, GUIDE.into())),
         // What windows run, not people. They print nothing of their own.
@@ -311,13 +312,129 @@ fn which(p: &[(&str, &str)]) -> Result<(String, u32, Option<Found>), String> {
     }
 }
 
+/// Makes sure that a name without its owner, or none, means one repository in the folder `at`. Gives the
+/// arguments to go on with and the whole name of the repository of that folder. The error says what to add.
+fn settle(args: &[String], root: &Path, at: &Path, (folder, fork): (Option<String>, Option<String>), adding: bool) -> Result<(Vec<String>, Option<String>), String> {
+    let known: &[&str] = if adding { ADDS } else { REPLIES };
+    // What is wrong with them is said later, and without a number GitHub CLI tells the whole name.
+    let Ok((repo, Some(pr))) = pairs(args, known).and_then(|p| given(&p)) else { return Ok((args.to_vec(), folder)) };
+    if repo.as_ref().is_some_and(|r| r.contains('/') || !here::possible(r)) {
+        return Ok((args.to_vec(), folder));
+    }
+    let is = |whole: &String| repo.as_ref().is_none_or(|r| here::same(r, whole));
+    let which_of = |original: &str, mine: &str| format!("#{pr} could be of {original} or of {mine}, the fork this folder is of. Say which with --repo {original} or --repo {mine}");
+    // A fork that is not `origin` only matters if it has that number too.
+    if adding && let Some(original) = folder.as_ref().filter(|o| is(o)) {
+        let has = |other: &String| github::numbered(root, pr).iter().any(|p| p.repo.eq_ignore_ascii_case(other)) || inbox::has_whole(root, other, pr) || here::open_in(at, other, pr) != Ok(false);
+        if let Some(other) = here::others(at).iter().find(|other| has(other)) {
+            return Err(which_of(original, other));
+        }
+    }
+    let Some((mine, original)) = fork.as_ref().zip(folder.as_ref()).filter(|(mine, original)| is(mine) && is(original)) else {
+        // A fork with another name than its original is told by that name.
+        let folder = fork.filter(is).or(folder);
+        return match &repo {
+            Some(r) if adding && !folder.as_ref().is_some_and(is) => {
+                Err(format!("--repo {r} doesn't say whose it is, and neither does this folder, which is not a checkout of it on GitHub. Add its owner: --repo OWNER/{r}"))
+            }
+            _ => Ok((args.to_vec(), folder)),
+        };
+    };
+    let named_alike = here::same(mine.rsplit('/').next().unwrap_or(mine), original);
+    let side = if adding { sent_to(root, at, mine, original, pr).filter(|&side| named_alike || side == original) } else { asked_about(root, mine, original, pr, repo.is_some()) };
+    let Some(side) = side else {
+        return Err(which_of(original, mine));
+    };
+    let mut args = args.to_vec();
+    if repo.is_none() {
+        // Its short name still joins the original if the pull request turns out to be there, made from this fork.
+        let name = if side == mine && named_alike { mine.rsplit('/').next().unwrap_or(mine) } else { side };
+        args.push(format!("--repo={name}"));
+    }
+    Ok((args, Some(side.to_owned())))
+}
+
+/// Whose pull request evidence from a fork is sent as: of the original only if GitHub says that one was made
+/// from this fork. Nothing if it can't be told. The list may be old, so GitHub is asked about the one it lacks.
+fn sent_to<'a>(root: &Path, at: &Path, mine: &'a str, original: &'a str, pr: u32) -> Option<&'a str> {
+    let lacks = |repo: &str| here::open_in(at, repo, pr) == Ok(false);
+    let all = github::numbered(root, pr);
+    let of = |repo: &str| all.iter().find(|p| p.repo.eq_ignore_ascii_case(repo));
+    match (of(mine), of(original)) {
+        // This fork may have just opened its own with that number.
+        (None, Some(p)) => (p.from.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(mine)) && lacks(mine)).then_some(original),
+        // One just opened in the original from this fork may not be in the list yet.
+        (Some(_), _) => None,
+        // What the inbox has of either by its whole name may be about the other pull request. What this fork
+        // sent by the short one isn't of either until GitHub says so, and goes on.
+        (None, None) if inbox::has_whole(root, mine, pr) || inbox::has_whole(root, original, pr) => None,
+        (None, None) => ((inbox::sent_as_short(root, mine, pr) || !inbox::sent_as_short(root, original, pr)) && (lacks(original) || lacks(mine))).then_some(mine),
+    }
+}
+
+/// Whose pull request `reply` is about in a fork: the one the inbox has. Nothing if it has both, unless
+/// `short` says that the short name was given and there is evidence by that name.
+fn asked_about<'a>(root: &Path, mine: &'a str, original: &'a str, pr: u32, short: bool) -> Option<&'a str> {
+    if inbox::sent_as_short(root, mine, pr) {
+        return Some(mine);
+    }
+    // One of nobody known goes by its short name in any folder.
+    if short && (inbox::sent_as_short(root, original, pr) || inbox::nobodys(root, original, pr)) {
+        return Some(original);
+    }
+    match (inbox::has(root, mine, pr), inbox::has(root, original, pr)) {
+        (true, true) => None,
+        (true, false) => Some(mine),
+        (false, true) => Some(original),
+        (false, false) => {
+            let all = github::numbered(root, pr);
+            let listed = |repo: &str| all.iter().any(|p| p.repo.eq_ignore_ascii_case(repo));
+            match (listed(mine), listed(original)) {
+                (true, true) => None,
+                (true, false) => Some(mine),
+                _ => Some(original),
+            }
+        }
+    }
+}
+
+/// `add` in the folder `at`.
+pub fn add_here(args: &[String], root: &Path, at: &Path, err: &mut impl Write) -> Result<String, String> {
+    let whose = here::whose(at);
+    let (args, folder) = settle(args, root, at, whose.clone(), true)?;
+    let said = add_from(&args, root, folder.as_deref(), err)?;
+    if let (Some(original), Some(_)) = whose {
+        // Its pull requests are there too, and a request about one has to find this folder.
+        let _ = env::current_dir().and_then(|now| wake::learn(root, &original, &now.join(at)));
+    }
+    Ok(said)
+}
+
+/// `reply` in the folder `at`.
+pub fn reply_here(args: &[String], root: &Path, at: &Path, out: &mut impl Write, err: &mut impl Write) -> Result<i32, String> {
+    let whose = here::whose(at);
+    let (args, folder) = settle(args, root, at, whose.clone(), false)?;
+    if let (Some(original), Some(mine)) = whose
+        && let Ok((Some(repo), Some(pr))) = pairs(&args, REPLIES).and_then(|p| given(&p))
+        && !repo.contains('/')
+        && here::same(&repo, &original)
+        && inbox::nobodys(root, &original, pr)
+    {
+        let _ = writeln!(err, "twoup: note: nobody knows whether {repo} #{pr} is of {original} or of {mine}: it was saved without its owner");
+    }
+    hand_over_from(&args, root, folder.as_deref(), out, err)
+}
+
+const ADDS: &[&str] = &["repo", "pr", "title", "ask", "agent", "after", "before", "size", "mark", "metric", "metric-up", "json"];
+const REPLIES: &[&str] = &["repo", "pr", "wait", "json"];
+
 #[cfg(test)]
 pub fn add(args: &[String], root: &Path) -> Result<String, String> {
     add_from(args, root, None, &mut io::sink())
 }
 
 pub fn add_from(args: &[String], root: &Path, at: Option<&str>, err: &mut impl Write) -> Result<String, String> {
-    let p = pairs(args, &["repo", "pr", "title", "ask", "agent", "after", "before", "size", "mark", "metric", "metric-up", "json"])?;
+    let p = pairs(args, ADDS)?;
     let size = match one(&p, "size") {
         None => [1280, 800],
         Some(s) => s
@@ -520,6 +637,10 @@ pub fn add_from(args: &[String], root: &Path, at: Option<&str>, err: &mut impl W
         }
         notes.extend(left);
     }
+    if story.owner.is_none() && !repo.contains('/') {
+        let whole = at.filter(|o| here::same(o, repo)).map_or_else(|| format!("OWNER/{repo}"), str::to_owned);
+        notes.push(format!("Warning: nobody knows whose {repo} #{pr} is, so it is shown apart from any pull request on GitHub. Send it with --repo {whole} to put it with its own."));
+    }
     others(root, &given, pr, at, None, err);
     // It only helps to find the agent again, so sending doesn't fail for it.
     let whole = if given.contains('/') { &given } else { repo };
@@ -553,6 +674,8 @@ fn free(root: &Path, given: &str, pr: u32, at: Option<&str>, old: Option<&Story>
     // of it before there was any evidence stops this one.
     let mine = |d: &Decision| place.new.is_none() || d.revision == 0;
     if let Some((repo, d)) = unread(root, &place.repo, pr).filter(|(_, d)| mine(d)).or_else(|| unread(root, place.other.as_deref()?, pr)) {
+        let dir = inbox::folder(root, &repo, pr);
+        wake::shown(&dir, &d, wake::commit(root, &dir, &d));
         let requests = d.requests.iter().map(|r| format!("\n  {}", r.replace('\n', "\n  "))).collect::<String>();
         let call = inbox::callable(root, &repo, pr, at);
         return Err(format!("{repo} #{pr} has a request you haven't read, so nothing was sent:{requests}\nRead it with: twoup reply --repo {call} --pr {pr}\nThen make the changes and run add again"));
@@ -681,7 +804,7 @@ pub fn look(root: &Path, repo: &str, pr: u32, at: Option<&str>) -> Result<Option
     let story = Story::load(root, repo, pr);
     // A person can also ask for a fix on a pull request nobody sent evidence for.
     let Some(d) = story.as_ref().map_or_else(|| inbox::asked(root, repo, pr), |s| s.decision(root)) else {
-        if story.is_none() && !matches!(github::head(root, repo, pr), Ok(Some(_))) {
+        if story.is_none() && github::numbered(root, pr).iter().filter(|p| p.named(repo, None, pr) || p.called(repo)).count() != 1 {
             return Err(format!("{repo} #{pr} is not in the inbox{}", inbox::near(root, repo, pr, at)));
         }
         return Ok(None);
@@ -689,7 +812,7 @@ pub fn look(root: &Path, repo: &str, pr: u32, at: Option<&str>) -> Result<Option
     // By its whole name: another repository could be called the same.
     let whole = story.as_ref().map(|s| s.repo.as_str()).or(d.repo.as_deref()).unwrap_or(repo);
     let dir = inbox::folder(root, whole, pr);
-    let listed = github::known(root, whole, pr);
+    let listed = github::known(root, whole, story.as_ref().and_then(|s| s.owner.as_deref()), pr);
     let got = match &listed {
         // Only its approval goes with new commits. A request that no agent read here is still given, and
         // `add` still waits for it.
@@ -715,7 +838,7 @@ pub fn reply(args: &[String], root: &Path) -> Result<(i32, String), String> {
 type Reply = (i32, String, Option<(PathBuf, Decision)>);
 
 fn read_reply(args: &[String], root: &Path, at: Option<&str>, err: &mut impl Write) -> Result<Reply, String> {
-    let p = pairs(args, &["repo", "pr", "wait", "json"])?;
+    let p = pairs(args, REPLIES)?;
     let wait = one(&p, "wait").map_or(Ok(0), |s| s.parse().map_err(|_| "--wait takes seconds, such as --wait 600"))?;
     let (given, pr, _) = which(&p)?;
     // Nobody waits longer than a year, and a larger number would overflow the clock.

@@ -33,9 +33,24 @@ export async function serve(command = "preview") {
   return { url, stop: () => server.kill() };
 }
 
+/** Visits each route once, so the development server compiles it before a test waits for it. */
+export async function compile(url, routes) {
+  if (!chrome) throw new Error("No Chrome or Chromium found. Set CHROME to its path.");
+  const browser = await chromium.launch({ executablePath: chrome });
+  try {
+    const page = await browser.newPage();
+    for (const route of routes) await page.goto(new URL(route, url).href, { waitUntil: "networkidle" });
+  } finally {
+    await browser.close();
+  }
+}
+
 export async function open(options, command) {
   if (!chrome) throw new Error("No Chrome or Chromium found. Set CHROME to its path.");
-  const server = await serve(command);
+  // The whole run shares one development server, started and compiled by tests/run.mjs.
+  // Without it (one file run by hand), this opens its own.
+  const shared = command === "dev" ? process.env.TWOUP_DEV_URL : undefined;
+  const server = shared ? { url: shared, stop: () => {} } : await serve(command);
   let browser;
   const close = async () => {
     try {

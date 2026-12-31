@@ -29,6 +29,8 @@ In Coolify:
 | Dockerfile | `/Dockerfile` |
 | Port | `80` |
 
+Coolify doesn't deploy when a commit lands on `main`. After a change in `site/` is merged to `main`, open the application in Coolify and press Deploy, then open https://twoup.sebasval.dev and check the change. This is also the last step of a release, when `release` in `src/config.ts` changes.
+
 Any static host works too: run `npm ci && npm run build` with Node 22.23.4 or newer and publish `dist`.
 
 Two optional variables, read when building, not when the container starts:
@@ -44,7 +46,7 @@ Two optional variables, read when building, not when the container starts:
 
 ## When a release is out
 
-In `src/config.ts`, set the version in `release`, now `{ version: "0.2.0" }`. The main button leads to the downloads in the install section, which are the files that `scripts/package.sh` builds. Check both links before deploying. With `release` set to `null`, the page offers to build from source instead.
+In `src/config.ts`, set the version in `release`, now `{ version: "0.3.0" }`. The main button leads to the downloads in the install section, which are the files that `scripts/package.sh` builds. Check both links before deploying. With `release` set to `null`, the page offers to build from source instead.
 
 ## Where things are
 

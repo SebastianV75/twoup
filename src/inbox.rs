@@ -4,7 +4,7 @@
 
 use crate::data::{Capture, Evidence, Mark, Metric, Perf, Pr, Shots, Spot};
 use crate::flow::{Fault, Seen};
-use crate::github::{Pull, State};
+use crate::github::{self, Pull, State};
 use crate::wake;
 use crate::wire::Inbox;
 use serde::{Deserialize, Serialize};
@@ -165,12 +165,11 @@ fn newer_story(dir: &Path, d: &Decision) -> bool {
     let Some(short) = repo.rsplit('/').next().filter(|s| !s.is_empty()) else { return false };
     let (Some(root), Some(pr)) = (dir.parent(), pr_number(dir)) else { return false };
     // An older one was read and is shown apart, so looking again would change nothing.
-    if Story::load(root, short, pr).is_none_or(|s| s.revision <= d.revision || now().saturating_sub(s.added) > READ) {
-        return false;
-    }
-    // The window only attaches a short-name story when only one open pull request on GitHub has that name.
-    let ambiguous = read::<crate::github::Inbox>(&root.join("github/inbox.json")).is_some_and(|i| i.pulls.iter().filter(|p| p.named(short, pr)).count() > 1);
-    !ambiguous
+    let Some(s) = Story::load(root, short, pr).filter(|s| s.revision > d.revision && now().saturating_sub(s.added) <= READ) else { return false };
+    // The window only attaches a short-name story to the only open pull request on GitHub it can be about.
+    let Some(i) = read::<crate::github::Inbox>(&root.join("github/inbox.json")) else { return true };
+    let about = |p: &&Pull| p.named(short, s.owner.as_deref(), pr);
+    i.pulls.iter().filter(about).count() < 2 && i.pulls.iter().filter(|p| p.named(repo, None, pr)).all(|p| about(&p))
 }
 
 fn pr_number(dir: &Path) -> Option<u32> {
@@ -313,7 +312,8 @@ fn short(repo: &str) -> &str {
 }
 
 /// The whole name of the repository of the story sent under a short one: `here` if it was sent from there,
-/// or else what GitHub said, or else what the folder it was sent from did.
+/// or else what GitHub said, or else what the folder it was sent from did. Nothing if it could be about two
+/// pull requests: one in the fork it was sent from and one made from it.
 fn owner(root: &Path, short: &str, pr: u32, here: Option<&str>) -> Option<String> {
     let story = Story::load(root, short, pr)?;
     let whole = |r: &String| r.contains('/') && self::short(r).eq_ignore_ascii_case(short);
@@ -321,7 +321,36 @@ fn owner(root: &Path, short: &str, pr: u32, here: Option<&str>) -> Option<String
     if sent.as_deref().zip(here).is_some_and(|(s, h)| s.eq_ignore_ascii_case(h)) {
         return sent;
     }
-    there(&folder(root, short, pr)).map(|t| t.repo).filter(whole).or(sent)
+    if let Some(said) = there(&folder(root, short, pr)).map(|t| t.repo).filter(whole) {
+        return Some(said);
+    }
+    let sent = sent?;
+    let mut about = github::numbered(root, pr).into_iter().filter(|p| p.named(short, Some(&sent), pr));
+    match (about.next(), about.next()) {
+        (Some(_), Some(_)) => None,
+        (Some(p), None) => Some(p.repo),
+        _ => Some(sent),
+    }
+}
+
+/// Whether the story sent under the short name of `whole` is of that repository.
+pub fn sent_as_short(root: &Path, whole: &str, pr: u32) -> bool {
+    owner(root, short(whole), pr, Some(whole)).is_some_and(|o| o.eq_ignore_ascii_case(whole))
+}
+
+/// Whether there is a story under the short name of `whole` that nobody knows whose it is.
+pub fn nobodys(root: &Path, whole: &str, pr: u32) -> bool {
+    Story::load(root, short(whole), pr).is_some_and(|s| s.owner.is_none()) && owner(root, short(whole), pr, None).is_none()
+}
+
+/// Whether the inbox has something about `pr` of the repository `whole`, by that name.
+pub fn has_whole(root: &Path, whole: &str, pr: u32) -> bool {
+    names(root, pr).iter().any(|r| r.eq_ignore_ascii_case(whole))
+}
+
+/// The same, under either name.
+pub fn has(root: &Path, whole: &str, pr: u32) -> bool {
+    sent_as_short(root, whole, pr) || has_whole(root, whole, pr)
 }
 
 /// How to call `repo` in a command that runs in a folder of `here`, where a short name may be another one.

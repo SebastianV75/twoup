@@ -25,6 +25,15 @@ case "$1 $2" in
   fi
   { echo "to $3"; cat; echo; } >>"$dir/sent"
   [ "$mode" = hang ] && exec sleep 60
+  # `gate` holds the answer back until the test writes `go`, and then does what `after` says.
+  if [ "$mode" = gate ]; then
+    while [ -d "$dir" ] && [ ! -f "$dir/go" ]; do sleep 0.05; done
+    mode=$(cat "$dir/go")
+  fi
+  if [ "$mode" = refuse ]; then
+    echo "The thread was not found. Thread ids belong to one environment." >&2
+    exit 1
+  fi
   if [ "$mode" = lost ]; then
     echo "Could not reach the T3 Code server at http://127.0.0.1:1. socket hang up" >&2
     exit 1
