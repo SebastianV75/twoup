@@ -93,9 +93,13 @@ struct Note {
     /// which had no place for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<bool>,
-    /// The commit the pull request was at when the agent first got this. Nothing if that wasn't seen.
+    /// The commit the pull request was at when the agent first got this, or when it started on its way
+    /// to it. Nothing if that wasn't seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<String>,
+    /// `add` showed it to the agent while refusing, so `at` is settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shown: bool,
     /// The person copied it, to give it to the agent by hand.
     #[serde(default)]
     copied: bool,
@@ -136,7 +140,7 @@ pub fn expect(dir: &Path, d: &Decision, wait: u64) -> io::Result<()> {
 
 fn push(v: &mut Vec<Note>, d: &Decision, wait: u64) {
     if d.verdict == Verdict::Changes && !v.iter().any(|n| n.answer == *d) {
-        v.push(Note { answer: d.clone(), due: now() + wait, since: 0, state: State::Waiting, read: Some(false), at: None, copied: false });
+        v.push(Note { answer: d.clone(), due: now() + wait, since: 0, state: State::Waiting, read: Some(false), at: None, shown: false, copied: false });
         v.drain(..v.len().saturating_sub(ANSWERS));
     }
 }
@@ -193,10 +197,7 @@ pub fn heard(dir: &Path, d: &Decision, at: Option<String>) {
     }
     let _ = edit(dir, |v| match v.iter_mut().find(|n| n.answer == *d) {
         Some(n) => {
-            // After a send that may have arrived, nobody knows when the agent first got it.
-            if !matches!(n.state, State::Sending | State::Unsure) {
-                first_got(n, at);
-            }
+            first_got(n, at);
             n.read = Some(true);
             // What came of telling it stays, for the person to see.
             if n.state == State::Waiting {
@@ -204,8 +205,19 @@ pub fn heard(dir: &Path, d: &Decision, at: Option<String>) {
             }
         }
         None => {
-            v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Read, read: Some(true), at, copied: false });
+            v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Read, read: Some(true), at, shown: false, copied: false });
             v.drain(..v.len().saturating_sub(ANSWERS));
+        }
+    });
+}
+
+/// `add` refused and showed this request. The agent still has to read it with `twoup reply`, but what it
+/// pushes from now on is its answer.
+pub fn shown(dir: &Path, d: &Decision, at: Option<String>) {
+    let _ = edit(dir, |v| {
+        if let Some(n) = v.iter_mut().find(|n| n.answer == *d) {
+            first_got(n, at);
+            n.shown = true;
         }
     });
 }
@@ -214,7 +226,7 @@ pub fn heard(dir: &Path, d: &Decision, at: Option<String>) {
 pub fn copied(dir: &Path, d: &Decision) {
     let _ = edit(dir, |v| match v.iter_mut().find(|n| n.answer == *d) {
         Some(n) => n.copied = true,
-        None => v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Nowhere, read: Some(false), at: None, copied: true }),
+        None => v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Nowhere, read: Some(false), at: None, shown: false, copied: true }),
     });
 }
 
@@ -239,9 +251,9 @@ pub fn got_at(dir: &Path, d: &Decision) -> Option<String> {
 }
 
 /// Keeps the commit the agent is getting this at. Only the first time counts, and not after it may have
-/// had it by other means: it could have pushed for it already.
+/// had it by other means, such as a send that may have arrived: it could have pushed for it already.
 fn first_got(n: &mut Note, at: Option<String>) {
-    if n.got() == Got::No {
+    if n.got() == Got::No && !n.shown && !matches!(n.state, State::Sending | State::Unsure) {
         n.at = at;
     }
 }
@@ -660,18 +672,25 @@ fn round(root: &Path, find: &impl Fn() -> Option<T3>, began: u64) {
                     continue;
                 }
             };
+            // Seen before it goes: what the agent pushes once it has it comes after. It is kept from the
+            // start, since the agent may read it before T3 Code answers.
+            let at = commit(root, &dir, &n.answer);
             // Taken back, held, read, replaced or done since it was looked at.
             let mine = edit(&dir, |v| {
-                v.iter().any(|o| o.answer == n.answer && o.due <= now()) && counts(root, &pr, &n.answer) && set(v, &n.answer, &State::Waiting, State::Sending)
+                let go = v.iter().any(|o| o.answer == n.answer && o.due <= now()) && counts(root, &pr, &n.answer);
+                if go {
+                    v.iter_mut().filter(|o| o.answer == n.answer && o.state == State::Waiting).for_each(|o| first_got(o, at.clone()));
+                }
+                go && set(v, &n.answer, &State::Waiting, State::Sending)
             });
             // Without having written it down it could go out again.
             let Ok(true) = mine else { continue };
-            // Seen before it goes: what the agent pushes once it has it comes after.
-            let at = commit(root, &dir, &n.answer);
             let end = tell(to.0, &to.1, &pr, &n.answer);
             let _ = edit(&dir, |v| {
-                if end == State::Sent {
-                    v.iter_mut().filter(|o| o.answer == n.answer).for_each(|o| first_got(o, at.clone()));
+                // It surely didn't arrive, so the commit it was at then says nothing, unless the agent
+                // got it some other way meanwhile.
+                if matches!(end, State::Failed(_)) {
+                    v.iter_mut().filter(|o| o.answer == n.answer && o.read != Some(true) && !o.shown).for_each(|o| o.at = None);
                 }
                 set(v, &n.answer, &State::Sending, end)
             });
