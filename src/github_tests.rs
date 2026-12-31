@@ -1814,6 +1814,55 @@ fn evidence_that_stays_apart_hears_how_its_pull_request_ended() {
     }
 }
 
+/// Reads the list `times` in the same window, an hour apart. `between` runs after each, with how many there were.
+fn read_times(fake: &Fake, times: usize, between: impl Fn(usize)) {
+    let (look, looks) = channel();
+    let (bin, read) = (fake.0.join("gh"), std::cell::Cell::new(0));
+    watch_list(&fake.0.join("github"), || Some(Gh::at(bin.clone())), &looks, |news| {
+        if matches!(news, News::Inbox(_)) {
+            read.set(read.get() + 1);
+            between(read.get());
+            inbox::LATER.set(inbox::LATER.get() + 3600);
+            look.send(Look::Again).unwrap();
+        }
+        read.get() < times
+    });
+}
+
+#[test]
+fn evidence_that_stays_apart_asks_github_again_only_when_something_changed() {
+    let open = json!({ "state": "OPEN", "closedAt": null });
+    let theirs = json!({ "nameWithOwner": "SebastianV75/twoup", "pullRequest": { "state": "OPEN", "closedAt": null, "headRepository": { "nameWithOwner": "bob/twoup" } } });
+    let cases = [
+        // Sent with the old remote of a transferred repository: GitHub answers with the new name, which is in the list.
+        ("transferred", json!({ "nameWithOwner": "SebastianV75/twoup", "pullRequest": open, "parent": null })),
+        // From somebody else's fork, renamed, or not there at all: nothing certain comes back.
+        ("other-fork", json!({ "nameWithOwner": "old/twoup", "pullRequest": null, "parent": theirs })),
+        ("other-name", json!({ "nameWithOwner": "old/other", "pullRequest": open, "parent": null })),
+        ("gone", Value::Null),
+    ];
+    for (name, said) in cases {
+        let fake = Fake::new(&format!("apart-asks-{name}"));
+        send_from(&fake, Some("old/twoup"), "Load,900,300,ms");
+        fake.set("states.json", &json!({ "data": { "o0": said, "p0": { "pullRequest": { "state": "OPEN" } } } }).to_string());
+        read_times(&fake, 4, |_| {});
+        let asked = || fake.calls().iter().filter(|c| c.contains("query states")).count();
+        assert_eq!(asked(), 1, "{name}");
+        // Its pull request is over, and leaves the list.
+        let mut left: Value = serde_json::from_str(include_str!("fixtures/github/inbox.json")).unwrap();
+        left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        let over = json!({ "state": "MERGED", "closedAt": "2099-01-01T00:00:00Z" });
+        fake.set("states.json", &json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": over, "parent": null }, "p0": { "pullRequest": over } } }).to_string());
+        read_times(&fake, 4, |n| {
+            if n == 2 {
+                fake.set("inbox.json", &left.to_string());
+            }
+        });
+        let there = inbox::there(&inbox::folder(&fake.0, "twoup", 4)).map(|t| t.state);
+        assert_eq!(there, Some(State::Merged), "{name}");
+    }
+}
+
 #[test]
 fn a_pull_request_keeps_the_fork_it_came_from_after_that_is_deleted() {
     let fake = Fake::new("fork-gone");

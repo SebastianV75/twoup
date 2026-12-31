@@ -607,6 +607,30 @@ fn a_request_from_before_updating_waits_until_the_list_says_whose_it_is() {
 }
 
 #[test]
+fn a_request_from_before_updating_doesnt_give_up_without_network() {
+    for sleeps in [false, true] {
+        let (b, dir) = sent_from(&format!("older-offline-{sleeps}"), "Ana/shop", "Bob/shop", "Ana/shop");
+        older_5(&b, "Bob/shop", "abc");
+        let d = ask_shop(&dir, Some("abc"));
+        // The one Twoup that stays open, so what it waits counts from the same start.
+        let began = now();
+        for wait in [WAIT, PATIENCE + 1, PATIENCE * 10] {
+            later(wait);
+            if sleeps {
+                slept(b.root());
+                later(WAIT);
+            }
+            round(b.root(), &|| b.t3(), began);
+            assert_eq!((b.times(), state(&dir, &d)), (0, Some(State::Waiting)), "{sleeps} {wait}");
+        }
+        // The network is back.
+        list_5(&b, "Bob/shop", "Ana/shop", "abc");
+        round(b.root(), &|| b.t3(), began);
+        assert_eq!((b.times(), state(&dir, &d)), (1, Some(State::Sent)), "{sleeps}: {}", b.sent());
+    }
+}
+
+#[test]
 fn a_request_read_before_the_list_says_whose_it_is_isnt_answered_by_an_older_push() {
     let (b, dir) = sent_from("older-read", "Ana/shop", "Bob/shop", "Ana/shop");
     // The person looked at one commit, and there was another when the agent read it.

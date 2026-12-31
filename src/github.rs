@@ -1644,6 +1644,7 @@ impl Pace {
 pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look>, tell: impl Fn(News) -> bool) {
     let mut last: Option<Inbox> = read(&dir.join("inbox.json"));
     let mut pace = Pace::default();
+    let mut silent = Silent::new();
     let running = |i: &Inbox| i.pulls.iter().any(|p| p.ci == Ci::Running);
     if let Some(i) = &last {
         // Opening the window again right away asks nothing.
@@ -1683,6 +1684,9 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
                 settle(&mut i, last.as_ref());
                 let same = last.as_ref().is_some_and(|l| (&l.pulls, &l.login) == (&i.pulls, &i.login));
                 pace.quiet = if same { pace.quiet + 1 } else { 0 };
+                if !same {
+                    silent.clear();
+                }
                 (pace.running, pace.until) = (running(&i), until);
                 if last.as_ref().is_some_and(|l| l.login != i.login) {
                     // Another account may not be allowed to read what this one was.
@@ -1690,7 +1694,7 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
                 }
                 // Before the list is kept: a request that waits for it needs to know if what isn't in it is open.
                 if let (None, Some(gh), Some(root)) = (until, gh(), dir.parent()) {
-                    pace.until = follow(root, &gh, &i, last.as_ref());
+                    pace.until = follow(root, &gh, &i, last.as_ref(), &mut silent);
                 }
                 if private(dir).is_ok() {
                     let _ = keep(dir, "inbox.json", &i);
@@ -1716,10 +1720,14 @@ pub fn watch_list(dir: &Path, gh: impl Fn() -> Option<Gh>, looks: &Receiver<Look
     }
 }
 
+/// The evidence GitHub didn't say anything certain about, by the repository it was sent from, the number
+/// and when. It is asked about again once the list changes: until then the answer would be the same.
+type Silent = HashSet<(String, u32, u64)>;
+
 /// Finds out what became of the PRs in the inbox that still wait and aren't in the list. Not being
 /// there says little: it may only be that nobody asks for your review anymore. Returns until when to
 /// leave GitHub alone. What can't be read now is asked for again with the next list.
-fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> {
+fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>, silent: &mut Silent) -> Option<u64> {
     const AT_ONCE: usize = 50;
     let all = inbox::everything(root);
     let stories = all.stories.iter().filter(|(_, d)| d.as_ref().is_none_or(|d| d.verdict == Verdict::Changes)).map(|(s, _)| (s.repo.as_str(), s.owner.as_deref().map(|o| (o, s.added)), s.pr));
@@ -1729,7 +1737,10 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> 
         let owner = sent.map(|(o, _)| o);
         let dir = inbox::folder(root, repo, pr);
         let was = inbox::there(&dir).filter(|t| crate::wake::same_repo(&t.repo, repo));
-        if i.pulls.iter().any(|p| p.named(repo, owner, pr)) {
+        // Evidence that stays apart, after a transfer for one, has its pull request in the list under the
+        // name GitHub gave for it.
+        let there_listed = |p: &Pull| was.as_ref().is_some_and(|t| p.number == pr && p.repo.eq_ignore_ascii_case(&t.repo));
+        if i.pulls.iter().any(|p| p.named(repo, owner, pr) || there_listed(p)) {
             if let Some(t) = was.filter(|t| t.state != State::Open) {
                 // Opened again.
                 let _ = inbox::keep_there(&dir, &There { state: State::Open, since: now(), ..t });
@@ -1752,7 +1763,8 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> 
             (None, Some((owner, at))) => Some(Sought { repo: owner.to_owned(), number: pr, sent: Some(at) }),
             _ => None,
         };
-        if let Some(sought) = sought.filter(|s| own_name(&s.repo)) {
+        let new = |s: &Sought| s.sent.is_none_or(|at| !silent.contains(&(s.repo.clone(), s.number, at)));
+        if let Some(sought) = sought.filter(|s| own_name(&s.repo) && new(s)) {
             todo.push((dir, repo, was.map(|t| t.state), sought));
         }
     }
@@ -1764,11 +1776,13 @@ fn follow(root: &Path, gh: &Gh, i: &Inbox, last: Option<&Inbox>) -> Option<u64> 
             Err(Trouble::Limited(u)) => return Some(u),
             Err(_) => return None,
         };
-        for (((dir, name, was), s), (repo, state)) in places.iter().zip(&of).zip(states).filter_map(|(t, now)| Some((t, now?))) {
+        for (((dir, name, was), s), said) in places.iter().zip(&of).zip(states) {
             // The first time, where it is is news too. Under another name it couldn't be found again.
-            let found = s.sent.is_some() && crate::wake::same_repo(&repo, name);
-            if found || s.sent.is_none() && state != was.unwrap_or(State::Open) {
+            let news = said.filter(|(repo, state)| if s.sent.is_some() { crate::wake::same_repo(repo, name) } else { *state != was.unwrap_or(State::Open) });
+            if let Some((repo, state)) = news {
                 let _ = inbox::keep_there(dir, &There { repo, state, since: now() });
+            } else if let Some(at) = s.sent {
+                silent.insert((s.repo.clone(), s.number, at));
             }
         }
         if until.is_some() {
