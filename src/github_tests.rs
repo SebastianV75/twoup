@@ -1864,6 +1864,43 @@ fn evidence_that_stays_apart_asks_github_again_only_when_something_changed() {
 }
 
 #[test]
+fn evidence_under_an_old_name_asks_github_once_while_the_list_has_it_under_the_new_one() {
+    let here = include_str!("fixtures/github/inbox.json");
+    let says = |state: &str| {
+        let pr = json!({ "state": state, "closedAt": null });
+        json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": pr, "parent": null }, "p0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": pr } } }).to_string()
+    };
+    // Sent with the whole old name, or with the short one while the list still had the old name.
+    for (name, repo, listed_before) in [("whole", "old/twoup", false), ("short", "twoup", true)] {
+        let fake = Fake::new(&format!("apart-moved-{name}"));
+        fake.set("states.json", &says("OPEN"));
+        if listed_before {
+            fake.set("inbox.json", &here.replace("SebastianV75/twoup", "old/twoup"));
+        }
+        let args = ["--repo", repo, "--pr", "4", "--title", "From the agent", "--agent", "Ada", "--metric", "Load,900,300,ms"];
+        crate::cli::add_from(&args.map(String::from), &fake.0, Some("old/twoup"), &mut io::sink()).unwrap();
+        let asked = || fake.calls().iter().filter(|c| c.contains("query states")).count();
+        if listed_before {
+            read_times(&fake, 1, |_| {});
+            assert_eq!(asked(), 0, "{name}");
+            fake.set("inbox.json", here);
+        }
+        read_times(&fake, 6, |_| {});
+        assert_eq!(asked(), 1, "{name}");
+        // Its pull request is over, and leaves the list.
+        let mut left: Value = serde_json::from_str(here).unwrap();
+        left["data"]["mine"]["nodes"].as_array_mut().unwrap().remove(0);
+        fake.set("states.json", &says("MERGED"));
+        read_times(&fake, 4, |n| {
+            if n == 2 {
+                fake.set("inbox.json", &left.to_string());
+            }
+        });
+        assert_eq!(inbox::over(&fake.0, repo, 4).map(|t| t.state), Some(State::Merged), "{name}");
+    }
+}
+
+#[test]
 fn evidence_that_stays_apart_is_asked_about_again_after_github_could_not_answer() {
     let over = json!({ "data": { "o0": { "nameWithOwner": "SebastianV75/twoup", "pullRequest": { "state": "MERGED", "closedAt": "2099-01-01T00:00:00Z" }, "parent": null } } });
     let wrong = "Something went wrong while executing your query.";
