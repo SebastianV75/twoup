@@ -214,10 +214,15 @@ pub fn heard(dir: &Path, d: &Decision, at: Option<String>) {
 /// `add` refused and showed this request. The agent still has to read it with `twoup reply`, but what it
 /// pushes from now on is its answer.
 pub fn shown(dir: &Path, d: &Decision, at: Option<String>) {
-    let _ = edit(dir, |v| {
-        if let Some(n) = v.iter_mut().find(|n| n.answer == *d) {
+    let _ = edit(dir, |v| match v.iter_mut().find(|n| n.answer == *d) {
+        Some(n) => {
             first_got(n, at);
             n.shown = true;
+        }
+        // Its note is gone if the pull request was closed before it went out, and then opened again.
+        None => {
+            v.push(Note { answer: d.clone(), due: 0, since: 0, state: State::Nowhere, read: Some(false), at, shown: true, copied: false });
+            v.drain(..v.len().saturating_sub(ANSWERS));
         }
     });
 }

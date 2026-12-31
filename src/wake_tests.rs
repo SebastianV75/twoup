@@ -1360,3 +1360,30 @@ fn reading_a_request_that_a_push_already_answered_does_not_bring_it_back() {
         assert_eq!(groups(&f, &mut s, &i, at), DECIDE, "{how}");
     }
 }
+
+/// Closed before the request went out, its note is dropped. Opened again, `add` shows the request, so
+/// it has to write one: what is pushed from then on is the answer.
+#[test]
+fn a_push_after_add_showed_a_request_that_lost_its_note_answers_it() {
+    for evidence in [false, true] {
+        let f = Fake::new(&format!("reopened-{evidence}"));
+        let (mut s, mut i, at, dir) = asked_on_4(&f, evidence);
+        let d: Decision = read(&dir.join("decision.json")).unwrap();
+        let open = i.clone();
+        i.pulls.retain(|p| p.number != 4);
+        listed_4(&f, &mut s, &i);
+        let closed = inbox::There { repo: "SebastianV75/twoup".into(), state: github::State::Closed, since: now() };
+        inbox::keep_there(&dir, &closed).unwrap();
+        send_4(&f);
+        assert_eq!(state(&dir, &d), None, "evidence {evidence}");
+
+        i = open;
+        inbox::keep_there(&dir, &inbox::There { state: github::State::Open, ..closed }).unwrap();
+        listed_4(&f, &mut s, &i);
+        assert!(add_4(&f).unwrap_err().contains("Change the title"), "evidence {evidence}");
+        push_to_4(&f, &mut s, &mut i, "abc1");
+        assert_eq!(reply_4(&f), ASKED, "evidence {evidence}");
+        assert_eq!(groups(&f, &mut s, &i, at), DECIDE, "evidence {evidence}");
+        assert_eq!(reply_4(&f), if evidence { ASKED } else { "waiting" }, "evidence {evidence}");
+    }
+}
