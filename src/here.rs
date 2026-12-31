@@ -125,13 +125,17 @@ pub fn others(at: &Path) -> Vec<String> {
 }
 
 /// Whether GitHub has an open pull request `pr` in `repo`, which the list may not have read yet. An error if
-/// it can't be asked now. With GitHub turned off or without its CLI, there is only the list to go by.
+/// it can't be asked now. With GitHub turned off, without its CLI or without an account in it, there is only
+/// the list to go by.
 pub fn open_in(at: &Path, repo: &str, pr: u32) -> Result<bool, String> {
-    let Some(gh) = github::find().filter(|_| !github::off()) else { return Ok(false) };
+    // The tests inside the program never ask the GitHub CLI of the machine they run on.
+    let Some(gh) = github::find().filter(|_| !github::off() && !cfg!(test)) else { return Ok(false) };
     match ask(&gh.bin, at, Some(repo), Some(pr)) {
         Ok(found) => Ok(found.open && same(&found.repo, repo)),
         // No such pull request, or no such repository anymore.
         Err(why) if why.contains("Could not resolve to a ") => Ok(false),
+        // Nobody is signed in, so the list can't be read either.
+        Err(why) if why.contains("gh auth login") || why.contains("GH_TOKEN") => Ok(false),
         Err(why) => Err(why),
     }
 }
