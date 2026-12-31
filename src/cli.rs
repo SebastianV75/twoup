@@ -314,7 +314,7 @@ fn which(p: &[(&str, &str)]) -> Result<(String, u32, Option<Found>), String> {
 
 /// Makes sure that a name without its owner, or none, means one repository in the folder `at`. Gives the
 /// arguments to go on with and the whole name of the repository of that folder. The error says what to add.
-fn settle(args: &[String], root: &Path, (folder, fork): (Option<String>, Option<String>), adding: bool) -> Result<(Vec<String>, Option<String>), String> {
+fn settle(args: &[String], root: &Path, at: &Path, (folder, fork): (Option<String>, Option<String>), adding: bool) -> Result<(Vec<String>, Option<String>), String> {
     let known: &[&str] = if adding { ADDS } else { REPLIES };
     // What is wrong with them is said later, and without a number GitHub CLI tells the whole name.
     let Ok((repo, Some(pr))) = pairs(args, known).and_then(|p| given(&p)) else { return Ok((args.to_vec(), folder)) };
@@ -322,6 +322,14 @@ fn settle(args: &[String], root: &Path, (folder, fork): (Option<String>, Option<
         return Ok((args.to_vec(), folder));
     }
     let is = |whole: &String| repo.as_ref().is_none_or(|r| here::same(r, whole));
+    let which_of = |original: &str, mine: &str| format!("#{pr} could be of {original} or of {mine}, the fork this folder is of. Say which with --repo {original} or --repo {mine}");
+    // A fork that is not `origin` only matters if it has that number too.
+    if adding && let Some(original) = folder.as_ref().filter(|o| is(o)) {
+        let has = |other: &String| github::numbered(root, pr).iter().any(|p| p.repo.eq_ignore_ascii_case(other)) || inbox::has_whole(root, other, pr) || here::open_in(at, other, pr) != Ok(false);
+        if let Some(other) = here::others(at).iter().find(|other| has(other)) {
+            return Err(which_of(original, other));
+        }
+    }
     let Some((mine, original)) = fork.as_ref().zip(folder.as_ref()).filter(|(mine, original)| is(mine) && is(original)) else {
         // A fork with another name than its original is told by that name.
         let folder = fork.filter(is).or(folder);
@@ -333,9 +341,9 @@ fn settle(args: &[String], root: &Path, (folder, fork): (Option<String>, Option<
         };
     };
     let named_alike = here::same(mine.rsplit('/').next().unwrap_or(mine), original);
-    let side = if adding { sent_to(root, mine, original, pr).filter(|&side| named_alike || side == original) } else { asked_about(root, mine, original, pr, repo.is_some()) };
+    let side = if adding { sent_to(root, at, mine, original, pr).filter(|&side| named_alike || side == original) } else { asked_about(root, mine, original, pr, repo.is_some()) };
     let Some(side) = side else {
-        return Err(format!("#{pr} could be of {original} or of {mine}, the fork this folder is of. Say which with --repo {original} or --repo {mine}"));
+        return Err(which_of(original, mine));
     };
     let mut args = args.to_vec();
     if repo.is_none() {
@@ -347,18 +355,20 @@ fn settle(args: &[String], root: &Path, (folder, fork): (Option<String>, Option<
 }
 
 /// Whose pull request evidence from a fork is sent as: of the original only if GitHub says that one was made
-/// from this fork. Nothing if it can't be told.
-fn sent_to<'a>(root: &Path, mine: &'a str, original: &'a str, pr: u32) -> Option<&'a str> {
+/// from this fork. Nothing if it can't be told. The list may be old, so GitHub is asked about the one it lacks.
+fn sent_to<'a>(root: &Path, at: &Path, mine: &'a str, original: &'a str, pr: u32) -> Option<&'a str> {
+    let lacks = |repo: &str| here::open_in(at, repo, pr) == Ok(false);
     let all = github::numbered(root, pr);
     let of = |repo: &str| all.iter().find(|p| p.repo.eq_ignore_ascii_case(repo));
     match (of(mine), of(original)) {
-        (None, Some(p)) => p.from.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(mine)).then_some(original),
+        // This fork may have just opened its own with that number.
+        (None, Some(p)) => (p.from.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(mine)) && lacks(mine)).then_some(original),
         // One just opened in the original from this fork may not be in the list yet.
         (Some(_), _) => None,
         // What the inbox has of either by its whole name may be about the other pull request. What this fork
         // sent by the short one isn't of either until GitHub says so, and goes on.
         (None, None) if inbox::has_whole(root, mine, pr) || inbox::has_whole(root, original, pr) => None,
-        (None, None) => (inbox::sent_as_short(root, mine, pr) || !inbox::sent_as_short(root, original, pr)).then_some(mine),
+        (None, None) => ((inbox::sent_as_short(root, mine, pr) || !inbox::sent_as_short(root, original, pr)) && (lacks(original) || lacks(mine))).then_some(mine),
     }
 }
 
@@ -391,7 +401,7 @@ fn asked_about<'a>(root: &Path, mine: &'a str, original: &'a str, pr: u32, short
 /// `add` in the folder `at`.
 pub fn add_here(args: &[String], root: &Path, at: &Path, err: &mut impl Write) -> Result<String, String> {
     let whose = here::whose(at);
-    let (args, folder) = settle(args, root, whose.clone(), true)?;
+    let (args, folder) = settle(args, root, at, whose.clone(), true)?;
     let said = add_from(&args, root, folder.as_deref(), err)?;
     if let (Some(original), Some(_)) = whose {
         // Its pull requests are there too, and a request about one has to find this folder.
@@ -403,7 +413,7 @@ pub fn add_here(args: &[String], root: &Path, at: &Path, err: &mut impl Write) -
 /// `reply` in the folder `at`.
 pub fn reply_here(args: &[String], root: &Path, at: &Path, out: &mut impl Write, err: &mut impl Write) -> Result<i32, String> {
     let whose = here::whose(at);
-    let (args, folder) = settle(args, root, whose.clone(), false)?;
+    let (args, folder) = settle(args, root, at, whose.clone(), false)?;
     if let (Some(original), Some(mine)) = whose
         && let Ok((Some(repo), Some(pr))) = pairs(&args, REPLIES).and_then(|p| given(&p))
         && !repo.contains('/')

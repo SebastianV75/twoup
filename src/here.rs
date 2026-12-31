@@ -109,6 +109,37 @@ pub fn whose(at: &Path) -> (Option<String>, Option<String>) {
     (original, mine)
 }
 
+/// The other repositories on GitHub that a remote of `at` has under the name of the original, such as a fork
+/// added as `mine`: a pull request can be inside one of them. `origin` is for [`whose`] to tell, and
+/// `upstream` is where the fork comes from.
+pub fn others(at: &Path) -> Vec<String> {
+    let said = remotes(at).unwrap_or_default();
+    let Some(original) = target(&said).and_then(|url| name(&url)) else { return Vec::new() };
+    let short = original.rsplit('/').next().unwrap_or_default();
+    said.lines()
+        .filter_map(|l| l.strip_prefix("remote.")?.split_once(".url "))
+        .filter(|(remote, url)| !["origin", "upstream"].contains(remote) && on_github(url))
+        .filter_map(|(_, url)| name(url))
+        .filter(|r| !r.eq_ignore_ascii_case(&original) && same(short, r))
+        .collect()
+}
+
+/// Whether GitHub has an open pull request `pr` in `repo`, which the list may not have read yet. An error if
+/// it can't be asked now. With GitHub turned off, without its CLI or without an account in it, there is only
+/// the list to go by.
+pub fn open_in(at: &Path, repo: &str, pr: u32) -> Result<bool, String> {
+    // The tests inside the program never ask the GitHub CLI of the machine they run on.
+    let Some(gh) = github::find().filter(|_| !github::off() && !cfg!(test)) else { return Ok(false) };
+    match ask(&gh.bin, at, Some(repo), Some(pr)) {
+        Ok(found) => Ok(found.open && same(&found.repo, repo)),
+        // No such pull request, or no such repository anymore.
+        Err(why) if why.contains("Could not resolve to a ") => Ok(false),
+        // Nobody is signed in, so the list can't be read either.
+        Err(why) if why.contains("gh auth login") || why.contains("GH_TOKEN") => Ok(false),
+        Err(why) => Err(why),
+    }
+}
+
 /// Whether an address is on GitHub, also by an alias for it in the SSH settings, such as `github-work`.
 fn on_github(url: &str) -> bool {
     let (ssh, host) = match url.split_once("://") {
